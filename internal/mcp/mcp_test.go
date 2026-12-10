@@ -81,7 +81,7 @@ func TestMCPStdio(t *testing.T) {
 		`{"jsonrpc":"2.0","id":5,"method":"bogus"}`,
 		`not json`,
 	)
-	if len(res) != 5 || len(res[1].Result.Tools) != 6 || res[4].Error == nil || res[4].Error.Code != -32601 {
+	if len(res) != 5 || len(res[1].Result.Tools) != 8 || res[4].Error == nil || res[4].Error.Code != -32601 {
 		t.Fatalf("%+v", res)
 	}
 	if res[2].Result.IsError || !strings.Contains(res[2].Result.Content[0].Text, `"stored": true`) {
@@ -119,6 +119,29 @@ func TestMCPStdio(t *testing.T) {
 		jsonInt(ask.QuestionID)+`","answer":"pgx v5"}}}`)
 	if res[0].Result.IsError || !strings.Contains(res[0].Result.Content[0].Text, `"ok": true`) {
 		t.Fatalf("reply: %+v", res[0])
+	}
+
+	res = session(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"team_standup","arguments":{"since":"12h","user":"alice"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"team_standup","arguments":{"since":"never"}}}`)
+	var st struct {
+		People []struct {
+			UserKey   string `json:"user_key"`
+			Decisions []struct {
+				Text string `json:"text"`
+			} `json:"decisions"`
+			Answered []struct {
+				Answer string `json:"answer"`
+			} `json:"answered"`
+		} `json:"people"`
+	}
+	if !strings.HasPrefix(res[0].Result.Content[0].Text, dataPreamble) ||
+		json.Unmarshal([]byte(unframe(res[0].Result.Content[0].Text)), &st) != nil || len(st.People) != 1 ||
+		st.People[0].UserKey != "alice@example.com" || len(st.People[0].Decisions) != 1 ||
+		len(st.People[0].Answered) != 1 || st.People[0].Answered[0].Answer != "pgx v5" {
+		t.Fatalf("standup: %s", res[0].Result.Content[0].Text)
+	}
+	if !res[1].Result.IsError || !strings.Contains(res[1].Result.Content[0].Text, "since") {
+		t.Fatalf("standup with a bad window: %+v", res[1])
 	}
 }
 

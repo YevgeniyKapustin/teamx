@@ -239,6 +239,12 @@ ALTER TABLE sessions ADD COLUMN tsv tsvector GENERATED ALWAYS AS
   (to_tsvector('simple', goal || ' ' || plan || ' ' || progress)) STORED;
 CREATE INDEX sessions_tsv ON sessions USING gin(tsv);
 `},
+	{5, "standup indexes", `
+-- GET /v1/standup reads decisions and questions by time
+CREATE INDEX knowledge_ts ON knowledge(ts);
+CREATE INDEX inbox_ts ON inbox(ts);
+CREATE INDEX inbox_answered_at ON inbox(answered_at) WHERE answered_at IS NOT NULL;
+`},
 }
 
 const migrateLockKey = 0x7465616d78310001 // "teamx1"

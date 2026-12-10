@@ -36,8 +36,9 @@ const (
 //	POST /v1/remember  record a decision / finding / lesson
 //	GET  /v1/search    ?q=&repo=&limit=  full-text search over decisions and session summaries
 //	GET  /v1/inbox     ?user=  questions to and from a user
-//	GET  /v1/feed      ?repo=&since_id=&limit=  events after a cursor
+//	GET  /v1/feed      ?repo=&since_id=&limit=  events after a cursor; ?tail=N: the newest N
 //	GET  /v1/handoff   ?repo=&task=  what closed sessions left for the next one on a task
+//	GET  /v1/standup   ?since=24h&repo=&user=  per person: sessions, decisions, questions
 func Handler(svc *core.Service, ping func(context.Context) error, log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -85,6 +86,12 @@ func Handler(svc *core.Service, ping func(context.Context) error, log *slog.Logg
 	})
 	mux.HandleFunc("GET /v1/feed", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
+		if t := q.Get("tail"); t != "" {
+			n, _ := strconv.Atoi(t)
+			out, err := svc.FeedTail(r.Context(), q.Get("repo"), n)
+			respond(w, log, map[string]any{"events": out}, err)
+			return
+		}
 		since, _ := strconv.ParseInt(q.Get("since_id"), 10, 64)
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		if limit == 0 {
@@ -92,6 +99,16 @@ func Handler(svc *core.Service, ping func(context.Context) error, log *slog.Logg
 		}
 		out, err := svc.Feed(r.Context(), q.Get("repo"), since, limit)
 		respond(w, log, map[string]any{"events": out}, err)
+	})
+	mux.HandleFunc("GET /v1/standup", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		d, err := core.ParseSince(q.Get("since"))
+		if err != nil {
+			respond(w, log, nil, err)
+			return
+		}
+		out, err := svc.Standup(r.Context(), d, q.Get("repo"), q.Get("user"))
+		respond(w, log, out, err)
 	})
 	return withTimeout(mux)
 }

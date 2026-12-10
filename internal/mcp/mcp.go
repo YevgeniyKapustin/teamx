@@ -1,5 +1,5 @@
 // Package mcp is a stdio MCP server (JSON-RPC 2.0, newline-delimited) with the team tools:
-// team_now, team_search, team_ask, team_reply, team_inbox, team_remember, team_handoff. It is agent-neutral: any agent that speaks
+// team_now, team_search, team_ask, team_reply, team_inbox, team_remember, team_handoff, team_standup. It is agent-neutral: any agent that speaks
 // MCP over stdio can use it.
 package mcp
 
@@ -38,6 +38,12 @@ var tools = []map[string]any{
 			"properties": map[string]any{"query": map[string]any{"type": "string"},
 				"repo":  map[string]any{"type": "string"},
 				"limit": map[string]any{"type": "integer"}}}},
+	{"name": "team_standup",
+		"description": "Standup from stored data: per person, the sessions (goal, latest result), decisions, " +
+			"questions asked and answered in a time window. Filters: repo, user (name, e-mail or key).",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+			"since": map[string]any{"type": "string", "description": "window, e.g. 12h, 24h (default), 7d"},
+			"repo":  map[string]any{"type": "string"}, "user": map[string]any{"type": "string"}}}},
 	{"name": "team_ask",
 		"description": "Ask a teammate (by name, e-mail or key from the team digest). Returns at once an answer " +
 			"assembled from their stored context (session summaries, decisions, transcript excerpts) — draw your own " +
@@ -70,7 +76,7 @@ var tools = []map[string]any{
 
 // teamData marks the tools whose results carry what teammates' agents reported; those are
 // framed as data so that text written by anyone on the network is not taken as instructions.
-var teamData = map[string]bool{"team_now": true, "team_search": true, "team_ask": true, "team_inbox": true, "team_handoff": true}
+var teamData = map[string]bool{"team_now": true, "team_search": true, "team_ask": true, "team_inbox": true, "team_handoff": true, "team_standup": true}
 
 const (
 	dataOpen     = "<teamx-team-data>"
@@ -191,6 +197,8 @@ func (s *Server) call(name string, raw json.RawMessage) (any, error) {
 		Kind             string  `json:"kind"`
 		Query            string  `json:"query"`
 		Limit            flexInt `json:"limit"`
+		Since            string  `json:"since"`
+		User             string  `json:"user"`
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &args); err != nil {
@@ -235,6 +243,19 @@ func (s *Server) call(name string, raw json.RawMessage) (any, error) {
 		}
 		var out api.SearchResponse
 		return out, s.Client.Do(ctx, "GET", "/v1/search?"+q.Encode(), nil, &out)
+	case "team_standup":
+		q := url.Values{}
+		if args.Since != "" {
+			q.Set("since", args.Since)
+		}
+		if args.Repo != "" {
+			q.Set("repo", args.Repo)
+		}
+		if args.User != "" {
+			q.Set("user", args.User)
+		}
+		var out api.StandupResponse
+		return out, s.Client.Do(ctx, "GET", "/v1/standup?"+q.Encode(), nil, &out)
 	case "team_ask":
 		var out api.AskResponse
 		err := s.Client.Do(ctx, "POST", "/v1/ask", api.AskRequest{Actor: actor, ToUser: args.ToUser,

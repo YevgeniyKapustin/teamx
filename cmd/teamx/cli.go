@@ -1,0 +1,394 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/enyonee/teamx/internal/api"
+	"github.com/enyonee/teamx/internal/client"
+	"github.com/enyonee/teamx/internal/core"
+	"github.com/enyonee/teamx/internal/ident"
+	"github.com/enyonee/teamx/internal/redact"
+)
+
+// cli is what the people-facing commands share: the server, the working directory the
+// identity and repository come from (as for the hooks), and the output streams.
+type cli struct {
+	c    *client.Client
+	cwd  string
+	out  io.Writer
+	errw io.Writer
+	now  func() time.Time
+}
+
+const cliAgent = "cli"
+
+func (x *cli) actor() api.Actor { return ident.Actor(x.cwd, cliAgent) }
+
+// parseFlags parses flags that may stand anywhere on the line (`teamx ask bob "why?" --json`)
+// and returns the remaining arguments.
+func parseFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	var rest []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			return rest, nil
+		}
+		rest = append(rest, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+}
+
+func newFlags(name string, errw io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(errw)
+	return fs
+}
+
+func (x *cli) call(method, path string, in, out any) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return x.friendly(x.c.Do(ctx, method, path, in, out))
+}
+
+// friendly adds what to do next to a network failure.
+func (x *cli) friendly(err error) error {
+	if err == nil || client.IsHTTP(err) {
+		return err
+	}
+	what, hint := diagnose(err, x.c.URL, 30*time.Second)
+	msg := fmt.Sprintf("cannot reach the server %s: %s", x.c.URL, what)
+	if hint != "" {
+		msg += " (" + hint + ")"
+	}
+	return errors.New(msg + "; run `teamx doctor` to check the setup")
+}
+
+func (x *cli) printJSON(v any) error {
+	enc := json.NewEncoder(x.out)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	return enc.Encode(v)
+}
+
+// age renders an RFC 3339 time as "3m ago".
+func (x *cli) age(ts string) string {
+	t, err := time.Parse(time.RFC3339, ts)
+	if err != nil {
+		return ts
+	}
+	return ago(x.now().Sub(t))
+}
+
+func ago(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+}
+
+// oneLine collapses whitespace and cuts to n runes.
+func oneLine(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n-1]) + "…"
+	}
+	return s
+}
+
+// indent writes text under a label, wrapped by the caller's indentation.
+func indentBlock(s, pad string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	for i := range lines {
+		lines[i] = pad + lines[i]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ---------------------------------------------------------------- now
+
+func (x *cli) nowCmd(args []string) error {
+	fs := newFlags("now", x.errw)
+	repo := fs.String("repo", "", "repository (default: the one in the current directory)")
+	task := fs.String("task", "", "show only this task")
+	all := fs.Bool("all", false, "all repositories")
+	asJSON := fs.Bool("json", false, "machine-readable output")
+	rest, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(rest) > 0 {
+		return errors.New("usage: teamx now [--repo R] [--task T] [--all] [--json]")
+	}
+	r := *repo
+	if r == "" && *task == "" && !*all {
+		r = ident.Repo(x.cwd)
+	}
+	q := make([]string, 0, 2)
+	if r != "" {
+		q = append(q, "repo="+urlEscape(r))
+	}
+	if *task != "" {
+		q = append(q, "task="+urlEscape(*task))
+	}
+	var out api.NowResponse
+	if err := x.call("GET", "/v1/now?"+strings.Join(q, "&"), nil, &out); err != nil {
+		return err
+	}
+	if *asJSON {
+		return x.printJSON(out)
+	}
+	scope := "all repositories"
+	switch {
+	case r != "" && *task != "":
+		scope = r + ", task " + *task
+	case r != "":
+		scope = r
+	case *task != "":
+		scope = "task " + *task
+	}
+	if len(out.Sessions) == 0 {
+		fmt.Fprintf(x.out, "Nobody has been working in %s in the last 24 hours.\n", scope)
+		if r != "" && *repo == "" {
+			fmt.Fprintln(x.out, "Use --all to see every repository.")
+		}
+		return nil
+	}
+	live := 0
+	for _, s := range out.Sessions {
+		if s.Live {
+			live++
+		}
+	}
+	fmt.Fprintf(x.out, "Sessions in %s, last 24h: %d (%d live)\n", scope, len(out.Sessions), live)
+	for _, s := range out.Sessions {
+		state := "ended " + s.Heartbeat
+		if s.Live {
+			state = "live, active " + s.Heartbeat
+		}
+		who := s.User
+		if s.Agent != "" {
+			who += " (" + s.Agent + ")"
+		}
+		head := fmt.Sprintf("\n%s — %s", who, state)
+		if r == "" && s.Repo != "" {
+			head += " — " + s.Repo
+		}
+		if s.Task != "" {
+			head += " — task " + s.Task
+		}
+		fmt.Fprintln(x.out, head)
+		field := func(label, v string) {
+			if strings.TrimSpace(v) != "" {
+				fmt.Fprintf(x.out, "  %-7s %s\n", label+":", oneLine(v, 200))
+			}
+		}
+		field("goal", s.Goal)
+		field("plan", s.Plan)
+		field("latest", s.LatestResult)
+	}
+	return nil
+}
+
+func urlEscape(s string) string {
+	return strings.NewReplacer("%", "%25", "&", "%26", "#", "%23", "+", "%2B", " ", "%20", "?", "%3F").Replace(s)
+}
+
+// ---------------------------------------------------------------- ask
+
+func (x *cli) ask(args []string) error {
+	fs := newFlags("ask", x.errw)
+	asJSON := fs.Bool("json", false, "machine-readable output")
+	rest, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(rest) < 2 {
+		return errors.New(`usage: teamx ask <name|e-mail> <question…> [--json]   (names come from "teamx now")`)
+	}
+	to, question := rest[0], strings.Join(rest[1:], " ")
+	var out api.AskResponse
+	err = x.call("POST", "/v1/ask", api.AskRequest{Actor: x.actor(), ToUser: to, Question: redact.String(question),
+		Repo: ident.Repo(x.cwd)}, &out)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return x.printJSON(out)
+	}
+	if out.Duplicate {
+		fmt.Fprintf(x.out, "You already asked this: question #%d to %s is still open.\n", out.QuestionID, out.ToUser)
+	} else {
+		fmt.Fprintf(x.out, "Question #%d sent to %s.\n", out.QuestionID, out.ToUser)
+	}
+	if out.RecipientSessionLive {
+		fmt.Fprintln(x.out, "They have a live session: the question reaches it on its next turn.")
+	} else {
+		fmt.Fprintln(x.out, "They have no live session: the question waits in their inbox until they start one.")
+	}
+	if strings.TrimSpace(out.AutoAnswer) != "" {
+		fmt.Fprintf(x.out, "\nFrom their stored context (not their own words):\n%s\n", indentBlock(out.AutoAnswer, "  "))
+	} else {
+		fmt.Fprintln(x.out, "\nNothing in their stored context matches the question.")
+	}
+	fmt.Fprintf(x.out, "\nSee their live answer with `teamx inbox` (question #%d).\n", out.QuestionID)
+	return nil
+}
+
+// ---------------------------------------------------------------- inbox
+
+func (x *cli) inbox(args []string) error {
+	fs := newFlags("inbox", x.errw)
+	asJSON := fs.Bool("json", false, "machine-readable output")
+	rest, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(rest) > 0 {
+		return errors.New("usage: teamx inbox [--json]")
+	}
+	me := x.actor()
+	var out map[string][]core.InboxItem
+	if err := x.call("GET", "/v1/inbox?user="+urlEscape(me.Key()), nil, &out); err != nil {
+		return err
+	}
+	if *asJSON {
+		return x.printJSON(out)
+	}
+	fmt.Fprintf(x.out, "Inbox of %s\n", me.Key())
+	toMe := out["to_me"]
+	open := 0
+	for _, it := range toMe {
+		if it.Status == "pending" || it.Status == "delivered" {
+			open++
+		}
+	}
+	fmt.Fprintf(x.out, "\nQuestions for you (%d, %d waiting for an answer):\n", len(toMe), open)
+	if len(toMe) == 0 {
+		fmt.Fprintln(x.out, "  none")
+	}
+	for _, it := range toMe {
+		fmt.Fprintf(x.out, "  #%d from %s, %s — %s\n", it.ID, it.From, x.age(it.TS.Format(time.RFC3339)), it.Status)
+		fmt.Fprintf(x.out, "     %s\n", oneLine(it.Question, 300))
+		if it.Answer != nil {
+			fmt.Fprintf(x.out, "     your answer: %s\n", oneLine(*it.Answer, 300))
+		} else if it.Status != "expired" {
+			fmt.Fprintf(x.out, "     reply: teamx reply %d <your answer>\n", it.ID)
+		}
+	}
+	fmt.Fprintf(x.out, "\nYour questions (%d):\n", len(out["from_me"]))
+	if len(out["from_me"]) == 0 {
+		fmt.Fprintln(x.out, "  none")
+	}
+	for _, it := range out["from_me"] {
+		fmt.Fprintf(x.out, "  #%d to %s, %s — %s\n", it.ID, it.To, x.age(it.TS.Format(time.RFC3339)), it.Status)
+		fmt.Fprintf(x.out, "     %s\n", oneLine(it.Question, 300))
+		if it.Answer != nil {
+			fmt.Fprintf(x.out, "     answer: %s\n", oneLine(*it.Answer, 300))
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- reply
+
+func (x *cli) reply(args []string) error {
+	fs := newFlags("reply", x.errw)
+	asJSON := fs.Bool("json", false, "machine-readable output")
+	rest, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(rest) < 2 {
+		return errors.New("usage: teamx reply <question id> <answer…> [--json]   (ids: teamx inbox)")
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(rest[0], "#"), 10, 64)
+	if err != nil || id <= 0 {
+		return fmt.Errorf("%q is not a question id: see `teamx inbox`", rest[0])
+	}
+	var out api.ReplyResponse
+	err = x.call("POST", "/v1/reply", api.ReplyRequest{Actor: x.actor(), QuestionID: id,
+		Answer: redact.String(strings.Join(rest[1:], " "))}, &out)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return x.printJSON(out)
+	}
+	if out.AlreadyAnswered {
+		fmt.Fprintf(x.out, "Question #%d already has an answer; the first answer stands, yours was not stored.\n", id)
+	} else {
+		fmt.Fprintf(x.out, "Answered question #%d. The asker sees it on their next turn.\n", id)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- remember
+
+func (x *cli) remember(args []string) error {
+	fs := newFlags("remember", x.errw)
+	kind := fs.String("kind", "decision", "decision, finding or lesson")
+	asJSON := fs.Bool("json", false, "machine-readable output")
+	rest, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	text := strings.TrimSpace(strings.Join(rest, " "))
+	if text == "" {
+		return errors.New("usage: teamx remember <text…> [--kind decision|finding|lesson] [--json]")
+	}
+	if !contains(api.KnowledgeKinds, *kind) {
+		return fmt.Errorf("--kind must be one of %s, got %q", strings.Join(api.KnowledgeKinds, ", "), *kind)
+	}
+	repo := ident.Repo(x.cwd)
+	var out api.RememberResponse
+	err = x.call("POST", "/v1/remember", api.RememberRequest{Actor: x.actor(), Repo: repo, Task: ident.Task(x.cwd),
+		Kind: *kind, Text: redact.String(text)}, &out)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return x.printJSON(out)
+	}
+	where := "for " + repo
+	if repo == "" {
+		where = "(no repository detected here)"
+	}
+	if out.Stored {
+		fmt.Fprintf(x.out, "Recorded %s #%d %s. Teammates see it in their next session digest.\n", *kind, out.ID, where)
+	} else {
+		fmt.Fprintf(x.out, "Already recorded %s: the same text is in the team's knowledge, nothing added.\n", where)
+	}
+	return nil
+}
+
+func contains(l []string, s string) bool {
+	for _, x := range l {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// isNetErr reports a failure to reach the server (as opposed to an answer from it).
+func isNetErr(err error) bool {
+	var ne net.Error
+	return err != nil && !client.IsHTTP(err) && (errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded))
+}

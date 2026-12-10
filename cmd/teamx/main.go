@@ -7,6 +7,8 @@
 //	teamx uninstall --agent claude [--scope user|project]
 //	teamx healthcheck [--url URL]                exit 0 when the server and its database answer
 //	teamx spool flush                            deliver events queued by short-lived hooks
+//	teamx now|ask|inbox|reply|remember           the team from a terminal (for people)
+//	teamx watch | standup | doctor               live feed, digest per person, setup check
 package main
 
 import (
@@ -50,6 +52,14 @@ Usage:
   teamx search [--repo R] [--limit N] <words>   (search the team's decisions and session summaries)
   teamx healthcheck [--url URL]                 (exit 0 when GET /health answers 200; for containers)
   teamx spool flush                             (deliver events queued by short-lived hooks)
+  teamx now [--repo R] [--task T] [--all] [--json]       who is doing what (default: this repository)
+  teamx ask <name> <question…> [--json]                  ask a teammate; stored context answers at once
+  teamx inbox [--json]                                   questions to you and your own questions
+  teamx reply <id> <answer…> [--json]                    answer a question
+  teamx remember <text…> [--kind decision|finding|lesson] [--json]
+  teamx watch [--repo R] [--all] [--turns] [--json]      live feed of the team (Ctrl-C to stop)
+  teamx standup [--since 24h] [--repo R] [--all] [--user U] [--json]
+  teamx doctor [--json]                                  check server, hooks, MCP, identity, spool (exit 1 on fail)
   teamx version
 
 Environment:
@@ -81,6 +91,11 @@ func main() {
 		err = searchCmd(args, os.Stdout)
 	case "healthcheck":
 		os.Exit(healthcheckCmd(args, os.Stdout, os.Stderr))
+	case "now", "ask", "inbox", "reply", "remember", "watch", "standup":
+		err = peopleCmd(cmd, args)
+	case "doctor":
+		cwd, _ := os.Getwd()
+		os.Exit(doctorCmd(args, os.Stdout, os.Stderr, cwd))
 	case "install", "uninstall":
 		err = installCmd(cmd, args, os.Stdout)
 	case "version", "--version":
@@ -296,4 +311,34 @@ func installSummary(cmd, agent, scope string, dry bool, changes []string, err er
 		}
 	}
 	return b.String()
+}
+
+// peopleCmd runs the commands for people: they use the identity and repository of the
+// current directory, as the hooks do.
+func peopleCmd(cmd string, args []string) error {
+	cwd, _ := os.Getwd()
+	x := &cli{c: client.New(), cwd: cwd, out: os.Stdout, errw: os.Stderr, now: time.Now}
+	var err error
+	switch cmd {
+	case "now":
+		err = x.nowCmd(args)
+	case "ask":
+		err = x.ask(args)
+	case "inbox":
+		err = x.inbox(args)
+	case "reply":
+		err = x.reply(args)
+	case "remember":
+		err = x.remember(args)
+	case "standup":
+		err = x.standup(args)
+	case "watch":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		err = x.watch(ctx, args)
+	}
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	return err
 }

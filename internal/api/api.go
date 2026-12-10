@@ -235,3 +235,54 @@ type Handoff struct {
 type HandoffResponse struct {
 	Handoffs []Handoff `json:"handoffs"`
 }
+
+// StandupSession is one session of a person inside the standup window.
+type StandupSession struct {
+	Session   string `json:"session"`
+	Agent     string `json:"agent"`
+	Repo      string `json:"repo"`
+	Task      string `json:"task"`
+	Status    string `json:"status"` // active | ended
+	Goal      string `json:"goal"`
+	Result    string `json:"result"`
+	Turns     int    `json:"turns"`
+	Started   string `json:"started"`
+	Heartbeat string `json:"heartbeat"`
+}
+
+// StandupDecision is a decision, finding or lesson recorded in the window.
+type StandupDecision struct {
+	Kind string `json:"kind"`
+	Repo string `json:"repo"`
+	Task string `json:"task,omitempty"`
+	Text string `json:"text"`
+	When string `json:"when"`
+}
+
+// StandupQuestion is a question asked or answered by the person in the window.
+type StandupQuestion struct {
+	ID       int64  `json:"id"`
+	Other    string `json:"other"` // the person on the other side
+	Repo     string `json:"repo,omitempty"`
+	Question string `json:"question"`
+	Status   string `json:"status"` // pending | delivered | answered | expired
+	Answer   string `json:"answer,omitempty"`
+	When     string `json:"when"`
+}
+
+// StandupPerson is everything one person did in the window.
+type StandupPerson struct {
+	User      string            `json:"user"`
+	UserKey   string            `json:"user_key"`
+	Tasks     []string          `json:"tasks"`
+	Sessions  []StandupSession  `json:"sessions"`
+	Decisions []StandupDecision `json:"decisions"`
+	Asked     []StandupQuestion `json:"asked"`
+	Answered  []StandupQuestion `json:"answered"`
+}
+
+// StandupResponse is the answer of GET /v1/standup: from stored data only, no model involved.
+type StandupResponse struct {
+	Since  string          `json:"since"` // RFC 3339 start of the window
+	People []StandupPerson `json:"people"`
+}
