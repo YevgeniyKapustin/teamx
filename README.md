@@ -14,7 +14,7 @@ One static binary does everything:
 |---|---|
 | `teamx serve` | HTTP API server on Postgres |
 | `teamx hook --agent <agent> <Event>` | agent hook: native hook JSON on stdin, native output on stdout |
-| `teamx mcp --agent <agent>` | stdio MCP server: `team_now`, `team_ask`, `team_reply`, `team_inbox`, `team_remember` |
+| `teamx mcp --agent <agent>` | stdio MCP server: `team_now`, `team_ask`, `team_reply`, `team_inbox`, `team_remember`, `team_handoff` |
 | `teamx install --agent claude\|codex\|hermes [--scope user\|project] [--project-dir DIR] [--url URL] [--dry-run]` | wire hooks + MCP into the agent's settings (`--scope project` is Claude Code only) |
 | `teamx uninstall --agent <agent> [--scope user\|project] [--project-dir DIR] [--dry-run]` | remove exactly that |
 | `teamx healthcheck [--url URL]` | exit 0 when `GET /health` answers 200 (used by the compose healthcheck); prints the URL and where it came from, the server version and the latency, or what failed (DNS, refused, timeout, HTTP status) with a hint |
@@ -34,6 +34,23 @@ returns a short digest of what teammates are doing; on every prompt only what ch
 `team_ask` needs no LLM on the server: it returns the stored summaries, decisions and
 transcript fragments that match the question, and the asking agent composes the answer. The
 question also lands in the teammate's session, so a live answer can follow.
+
+## Overlaps and handoffs
+
+**Overlaps.** After the agent edits a file, its hook reports the file (`touch`, the path
+relative to the repository root). When another person's live session in the same repository
+changed the same file within the last 8 hours, or works on the same task (branch or
+`TEAMX_TASK`; default branches such as `main` do not count), both sides are told once: the
+team context block gets an `Overlaps` section, and the person sees a one-line notice, e.g.
+`teamx: overlap: Alexey (session 3f2a9c1d, task LFS-9030) is changing internal/x.go`. The one
+who edits second hears it right after the edit, the other on their next prompt. Nothing is
+locked. A touch that cannot reach the server waits in the local spool.
+
+**Handoffs.** When a session closes (end event or `--session-idle`), the server keeps a
+handoff for its task, assembled from what it already has (no LLM): goal, latest result, plan,
+the decisions the session recorded and the files it changed. The first new session on that
+task, by anyone, gets a short `Handoff` section at the top of its digest; `team_handoff`
+returns the latest handoffs of a task in full.
 
 ## Security: no authentication
 
@@ -122,7 +139,8 @@ Docker compose reads `POSTGRES_PASSWORD`, `TEAMX_BIND` and `TEAMX_PORT` from `.e
 
 `team_now` (what teammates are doing), `team_ask` (ask a teammate), `team_reply` (answer a
 question addressed to you), `team_inbox` (questions to and from you in full), `team_remember`
-(record a decision, finding or lesson).
+(record a decision, finding or lesson), `team_handoff` (what closed sessions left for the next
+one on a task).
 
 ## Privacy
 
@@ -135,7 +153,7 @@ is visible to the whole team.
 ## API
 
 Neutral events (`POST /v1/events`): `session_start`, `prompt`, `subagent_done`, `turn_end`,
-`session_end`, `decision`. An optional client `event_id` makes a retry idempotent (the
+`session_end`, `decision`, `touch` (`paths` the agent changed). An optional client `event_id` makes a retry idempotent (the
 original response is replayed; the same id with other content is `409`).
 
 | Endpoint | |
@@ -149,6 +167,7 @@ original response is replayed; the same id with other content is `409`).
 | `POST /v1/remember` | record a decision / finding / lesson |
 | `GET /v1/inbox?user=` | questions to and from a person |
 | `GET /v1/feed?repo=&since_id=&limit=` | events after a cursor |
+| `GET /v1/handoff?repo=&task=` | latest handoffs of a task (every repository when `repo` is empty) |
 
 Questions expire after `--question-ttl` (default 24 h) and the asker sees `queued_expired`;
 a late answer is still delivered. Chains of questions asked while answering questions are

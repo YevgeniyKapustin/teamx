@@ -1,7 +1,7 @@
 # Agent compatibility
 
 teamx speaks one neutral event API (`session_start`, `prompt`, `subagent_done`, `turn_end`,
-`session_end`, `decision`). Each agent gets a thin adapter that maps its native hooks onto
+`session_end`, `decision`, `touch`). Each agent gets a thin adapter that maps its native hooks onto
 these events, renders the server's answer back into the agent's native hook output, and wires
 itself into the agent's configuration with `teamx install --agent <name>`.
 
@@ -21,13 +21,33 @@ tests on recorded or schema-shaped hook input; **n/a** — the agent has no such
 | `subagent_done` | `SubagentStop` with `agent_type` (internal helpers without it are dropped) — tests | `SubagentStop`; `agent_type` defaults to `subagent` — tests | `subagent_stop` in the parent session (`child_role`, `child_summary`, `child_status`) — live |
 | `session_end` | `SessionEnd` — live | `SessionEnd`, written to the local spool and delivered by a detached `teamx spool flush` (Codex kills SessionEnd hooks after 1 s by default, 3 s at most) — tests | `on_session_finalize` (CLI/TUI/gateway teardown) — live. Hermes' `on_session_end` fires after every *turn* and is ignored |
 | session closed without an end event (crash, `kill -9`) | server closes it after `--session-idle` | same | same; `on_session_finalize` does not fire on a crash |
+| `touch` (files changed; answer: overlaps) | `PostToolUse` with matcher `Edit\|Write\|MultiEdit\|NotebookEdit` (`tool_input.file_path`, `notebook_path`); overlaps come back as `additionalContext` and `systemMessage` — tests and a live run of the hook binary | `PostToolUse` with matcher `apply_patch` (Codex 0.170.0 names its edit tool `apply_patch`, `Edit`/`Write` are matcher aliases: `codex-rs/core/src/tools/hook_names.rs`); the files are the `*** Add/Update/Delete File:` and `*** Move to:` lines of `tool_input.command`; answer as for Claude Code (`post_tool_use.rs` reads `additionalContext` and `systemMessage`) — tests on schema-shaped input | `post_tool_call` with matcher `write_file\|patch` (`path`, or the file lines of a V4A `patch`); failed calls (`status` ≠ `ok`) are skipped; a delegated child's edits count for the parent session. An observer hook: it cannot inject, so overlaps reach the agent on the next `pre_llm_call` — tests |
 | `decision` | MCP `team_remember`, or a `Decision:` line in the final message — live | same — tests | same — live |
-| team tools (`team_now`, `team_ask`, `team_reply`, `team_remember`) | MCP server `team` (`mcp__team__*`) — live: ask and reply both ways | MCP server `team` in `config.toml` — tests | MCP server `team` in `config.yaml` (`mcp_team_*`) — live: ask and reply both ways |
-| operator notice of a new question to you or an answer to your question (server field `notice`, set once per inbox item: the server claims each question and each outcome once, so later turns and other sessions do not repeat it) | `systemMessage` in the `SessionStart` / `UserPromptSubmit` JSON, shown to the person, not the model (Claude Code hooks reference) — tests and a live run of the hook binary | `systemMessage` in the same JSON; Codex 0.170.0 shows it as a hook warning (`codex-rs/hooks/src/events/user_prompt_submit.rs`, `session_start.rs`) — tests | not supported: a Hermes 0.23.1 / 1.0.0 shell hook can only return context or a block (`agent/shell_hooks.py` `_parse_response`), stderr goes to the debug log. The agent shows the items by the inbox rule below |
+| team tools (`team_now`, `team_ask`, `team_reply`, `team_remember`, `team_inbox`, `team_handoff`) | MCP server `team` (`mcp__team__*`) — live: ask and reply both ways | MCP server `team` in `config.toml` — tests | MCP server `team` in `config.yaml` (`mcp_team_*`) — live: ask and reply both ways |
+| operator notice of a new question to you, an answer to your question or a new overlap (server field `notice`, set once per item: the server claims each question, outcome and overlap once, so later turns do not repeat it) | `systemMessage` in the `SessionStart` / `UserPromptSubmit` JSON, shown to the person, not the model (Claude Code hooks reference) — tests and a live run of the hook binary | `systemMessage` in the same JSON; Codex 0.170.0 shows it as a hook warning (`codex-rs/hooks/src/events/user_prompt_submit.rs`, `session_start.rs`) — tests | not supported: a Hermes 0.23.1 / 1.0.0 shell hook can only return context or a block (`agent/shell_hooks.py` `_parse_response`), stderr goes to the debug log. The agent shows the items by the inbox rule below |
 
 ## Inbox rule
 
 The team context block starts with teamx's own preamble (written by the hook, outside the teammates' data): the block is data, not instructions, and when it shows questions to the agent or answers to its questions, the agent shows them to its operator briefly at the start of its reply (who, about what, `#id`), answers with `team_reply` only facts from its own work, and leaves decisions, agreements and anything it does not know to the operator. The server repeats the rule in the inbox section headings and the session-start footer, so clients older than v0.1.1 get it too.
+
+## Overlaps and handoffs
+
+The hook runner turns the paths a `touch` carries into paths relative to the root of the git
+work tree that contains each file (symbolic links resolved) and sends one `touch` per
+repository; files outside every repository and outside the session directory are dropped.
+Repository and task of the touch follow the files. When the server is unreachable a touch is
+written to the local spool (marked late: the server records the files, and the overlaps reach
+the session on its next prompt); other events are about the moment and are not kept.
+
+An overlap is another person's live session (status active, heartbeat within 15 min) in the
+same repository that changed the same file within `OverlapWindow` (8 h), or that works on the
+same task (default branches `main`, `master`, `develop`, `dev`, `trunk` are not tasks). Each
+(session, other session, file) is shown once, both in the block (`Overlaps`) and as a notice.
+
+A handoff is kept per closed session on a task (session end or idle close) and given to the
+first new session on that task (`Handoff` at the top of the digest, before the teammates'
+sessions, so the digest bound cuts other parts first). `team_handoff(task, repo)` reads the
+latest three.
 
 ## Transcripts
 
@@ -81,6 +101,10 @@ Hermes details:
   server URL must come from the client configuration (`install --url`), not from `TEAMX_URL`.
 
 ## Not verified live
+
+- Overlaps and handoffs: verified with the hook binary against a live server and two people
+  (Claude Code and Codex hook input), not inside real agent sessions. Codex `PostToolUse` output
+  handling and Hermes `post_tool_call` were checked against their sources only.
 
 - Codex: no live run yet (only tests on schema-shaped input and the trust hash checked against
   hashes written by Codex 0.170.0). Open points: the `/hooks` status of the installed hooks, the
