@@ -1,0 +1,270 @@
+package claude
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/enyonee/teamx/internal/adapter"
+	"github.com/enyonee/teamx/internal/api"
+)
+
+func TestParse(t *testing.T) {
+	a := Adapter{}
+	cases := []struct {
+		native, input string
+		check         func(*api.Event) bool
+	}{
+		{"SessionStart", `{"session_id":"s1","cwd":"/w","source":"resume","hook_event_name":"SessionStart"}`,
+			func(e *api.Event) bool { return e.Type == api.SessionStart && e.Source == "resume" && e.Cwd == "/w" }},
+		{"UserPromptSubmit", `{"session_id":"s1","prompt":"do it"}`,
+			func(e *api.Event) bool { return e.Type == api.Prompt && e.Text == "do it" }},
+		{"SubagentStop", `{"session_id":"s1","agent_type":"Explore","agent_id":"x","last_assistant_message":"found"}`,
+			func(e *api.Event) bool {
+				return e.Type == api.SubagentDone && e.AgentType == "Explore" && e.Text == "found"
+			}},
+		{"Stop", `{"session_id":"s1","last_assistant_message":"done"}`,
+			func(e *api.Event) bool { return e.Type == api.TurnEnd && e.Text == "done" }},
+		{"SessionEnd", `{"session_id":"s1","reason":"exit"}`,
+			func(e *api.Event) bool { return e.Type == api.SessionEnd && e.Reason == "exit" }},
+	}
+	for _, c := range cases {
+		e, err := a.Parse(c.native, []byte(c.input))
+		if err != nil || e == nil || e.SessionID != "s1" || !c.check(e) {
+			t.Fatalf("%s: %+v %v", c.native, e, err)
+		}
+	}
+	// prompt-suggestion helper: SubagentStop without agent_type is dropped
+	if e, err := a.Parse("SubagentStop", []byte(`{"session_id":"s1","last_assistant_message":"suggestion"}`)); e != nil || err != nil {
+		t.Fatalf("helper not dropped: %+v %v", e, err)
+	}
+	if _, err := a.Parse("Bogus", []byte(`{}`)); err == nil {
+		t.Fatal("unknown event accepted")
+	}
+	if _, err := a.Parse("Stop", []byte(`not json`)); err == nil {
+		t.Fatal("garbage accepted")
+	}
+}
+
+func TestRender(t *testing.T) {
+	a := Adapter{}
+	out := a.Render("UserPromptSubmit", api.EventResponse{Context: "ctx <b>"})
+	var v struct {
+		H struct {
+			Name string `json:"hookEventName"`
+			Ctx  string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out, &v); err != nil || v.H.Name != "UserPromptSubmit" || v.H.Ctx != "ctx <b>" {
+		t.Fatalf("%s %v", out, err)
+	}
+	if a.Render("Stop", api.EventResponse{Context: "x"}) != nil || a.Render("SessionStart", api.EventResponse{}) != nil {
+		t.Fatal("unexpected output")
+	}
+}
+
+func TestTranscriptExcerpt(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "s.jsonl")
+	lines := []string{
+		`{"type":"user","message":{"role":"user","content":"fix the bug, key sk-` + `ant-abcdefghijklmnopqrstuv"}}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Looking."},{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"secret output"}]}}`,
+		`{"type":"user","message":{"role":"user","content":"<task-notification>done</task-notification>"}}`,
+		`garbage`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Fixed."}]}}`,
+	}
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := TranscriptExcerpt(p)
+	want := "USER: fix the bug, key [REDACTED:api-key]\nASSISTANT: Looking.\nASSISTANT: Fixed."
+	if got != want {
+		t.Fatalf("got %q", got)
+	}
+	if TranscriptExcerpt(filepath.Join(t.TempDir(), "missing")) != "" || TranscriptExcerpt("") != "" {
+		t.Fatal("missing file")
+	}
+}
+
+func readJSON(t *testing.T, p string) map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func countOurHooks(settings map[string]any) int {
+	n := 0
+	hooks, _ := settings["hooks"].(map[string]any)
+	for _, groups := range hooks {
+		for _, g := range groups.([]any) {
+			for _, h := range g.(map[string]any)["hooks"].([]any) {
+				if isOurHook(h) {
+					n++
+				}
+			}
+		}
+	}
+	return n
+}
+
+func TestInstallUserScope(t *testing.T) {
+	noClaudeCLI(t)
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	settings := filepath.Join(dir, "settings.json")
+	claudeJSON := filepath.Join(dir, ".claude.json")
+	foreign := `{"model":"opus","hooks":{"Stop":[{"hooks":[{"type":"command","command":"notify-send done"}]}]}}`
+	if err := os.WriteFile(settings, []byte(foreign), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(claudeJSON, []byte(`{"numStartups": 12345678901234567, "mcpServers":{"other":{"command":"x"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := Adapter{}
+	opts := adapter.InstallOptions{Scope: "user", Binary: "/opt/team x/teamx"}
+	for range 2 {
+		if _, err := a.Install(opts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := readJSON(t, settings)
+	if countOurHooks(s) != len(events) || s["model"] != "opus" {
+		t.Fatalf("settings: %v", s)
+	}
+	stop := s["hooks"].(map[string]any)["Stop"].([]any)
+	if len(stop) != 2 || !strings.Contains(stop[1].(map[string]any)["hooks"].([]any)[0].(map[string]any)["command"].(string),
+		`'/opt/team x/teamx' hook --agent claude Stop`) {
+		t.Fatalf("stop hooks: %v", stop)
+	}
+	cj, _ := os.ReadFile(claudeJSON)
+	if !strings.Contains(string(cj), "12345678901234567") {
+		t.Fatalf("large number not preserved: %s", cj)
+	}
+	m := readJSON(t, claudeJSON)["mcpServers"].(map[string]any)
+	if m["other"] == nil || !isOurMCP(m["team"]) {
+		t.Fatalf("mcp: %v", m)
+	}
+	if st, _ := os.Stat(settings); st.Mode().Perm() != 0o644 {
+		t.Fatalf("mode changed: %v", st.Mode())
+	}
+
+	if _, err := a.Uninstall(opts); err != nil {
+		t.Fatal(err)
+	}
+	s = readJSON(t, settings)
+	if countOurHooks(s) != 0 || len(s["hooks"].(map[string]any)["Stop"].([]any)) != 1 {
+		t.Fatalf("after uninstall: %v", s)
+	}
+	m = readJSON(t, claudeJSON)["mcpServers"].(map[string]any)
+	if _, ok := m["team"]; ok || m["other"] == nil {
+		t.Fatalf("mcp after uninstall: %v", m)
+	}
+	backups, _ := filepath.Glob(filepath.Join(dir, "*.teamx-backup-*"))
+	if len(backups) == 0 {
+		t.Fatal("no backups written")
+	}
+}
+
+func TestInstallProjectScopeAndConflict(t *testing.T) {
+	dir := t.TempDir()
+	a := Adapter{}
+	opts := adapter.InstallOptions{Scope: "project", ProjectDir: dir, Binary: "/usr/local/bin/teamx"}
+	if _, err := a.Install(opts); err != nil {
+		t.Fatal(err)
+	}
+	s := readJSON(t, filepath.Join(dir, ".claude", "settings.local.json"))
+	if countOurHooks(s) != len(events) || len(s["enabledMcpjsonServers"].([]any)) != 1 {
+		t.Fatalf("%v", s)
+	}
+	if !isOurMCP(readJSON(t, filepath.Join(dir, ".mcp.json"))["mcpServers"].(map[string]any)["team"]) {
+		t.Fatal("mcp not installed")
+	}
+	ch, err := a.Install(opts)
+	if err != nil || len(ch) != 0 {
+		t.Fatalf("second install changed files: %v %v", ch, err)
+	}
+	if _, err := a.Uninstall(opts); err != nil {
+		t.Fatal(err)
+	}
+	s = readJSON(t, filepath.Join(dir, ".claude", "settings.local.json"))
+	if len(s) != 0 {
+		t.Fatalf("leftovers: %v", s)
+	}
+
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, ".mcp.json"), []byte(`{"mcpServers":{"team":{"command":"someone-else"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Install(adapter.InstallOptions{Scope: "project", ProjectDir: other, Binary: "/usr/local/bin/teamx"}); err == nil {
+		t.Fatal("overwrote an unrelated MCP server")
+	}
+	if _, err := os.Stat(filepath.Join(other, ".claude", "settings.local.json")); !os.IsNotExist(err) {
+		t.Fatal("settings written despite the conflict")
+	}
+}
+
+// noClaudeCLI makes the installer write ~/.claude.json itself, as without a claude binary.
+func noClaudeCLI(t *testing.T) {
+	t.Helper()
+	t.Setenv("PATH", t.TempDir())
+}
+
+// With the claude CLI on PATH, the user-scope MCP server is registered through
+// "claude mcp add/remove -s user" so a running Claude Code, which rewrites ~/.claude.json,
+// does not race with the installer; teamx itself leaves the file alone.
+func TestInstallUserScopeUsesClaudeCLI(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	bin := t.TempDir()
+	log := filepath.Join(dir, "calls.log")
+	script := "#!/bin/sh\necho \"$*\" >> '" + log + "'\n"
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	claudeJSON := filepath.Join(dir, ".claude.json")
+	orig := `{"mcpServers":{"other":{"command":"x"},"team":{"type":"stdio","command":"/old/teamx","args":["mcp","--agent","claude"]}}}`
+	if err := os.WriteFile(claudeJSON, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := Adapter{}
+	opts := adapter.InstallOptions{Scope: "user", Binary: "/opt/teamx"}
+	if _, err := a.Install(opts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Uninstall(opts); err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := os.ReadFile(log)
+	want := "mcp remove -s user team\nmcp add -s user team -- /opt/teamx mcp --agent claude\nmcp remove -s user team\n"
+	if string(calls) != want {
+		t.Fatalf("claude calls:\n%s\nwant:\n%s", calls, want)
+	}
+	if b, _ := os.ReadFile(claudeJSON); string(b) != orig {
+		t.Fatalf("teamx wrote %s itself: %s", claudeJSON, b)
+	}
+	if countOurHooks(readJSON(t, filepath.Join(dir, "settings.json"))) != 0 {
+		t.Fatal("hooks left after uninstall")
+	}
+	// already registered with this binary (as the CLI writes it): nothing to run
+	_ = os.Remove(log)
+	cur := `{"mcpServers":{"team":{"type":"stdio","command":"/opt/teamx","args":["mcp","--agent","claude"],"env":{}}}}`
+	if err := os.WriteFile(claudeJSON, []byte(cur), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Install(opts); err != nil {
+		t.Fatal(err)
+	}
+	if calls, _ := os.ReadFile(log); len(calls) != 0 {
+		t.Fatalf("reinstall ran claude: %s", calls)
+	}
+}

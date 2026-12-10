@@ -1,0 +1,1365 @@
+// Package core is the agent-neutral domain logic: session cards, the event feed, team
+// knowledge, the question inbox, context digests and retrieval, stored in Postgres.
+//
+// There is no authentication: the actor in a request is trusted. The service is meant for
+// an internal network only (VPN, Tailscale, a cluster network).
+package core
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/enyonee/teamx/internal/api"
+	"github.com/enyonee/teamx/internal/redact"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	liveWindow         = 15 * time.Minute
+	recentHours        = 24
+	transcriptLimit    = 40_000
+	notificationPrefix = "<task-notification>"
+	maxQuestionRunes   = 8_000
+	maxAnswerRunes     = 32_000
+	// inboxShown, inboxQuestionRunes and inboxAnswerRunes cap the inbox in an agent's
+	// context: items per section and runes per question or answer; inboxNoteReserve is kept
+	// for the closing "more in team_inbox" line
+	inboxShown         = 5
+	inboxQuestionRunes = 500
+	inboxAnswerRunes   = 1500
+	inboxNoteReserve   = 120
+	// digestBodyMin is the least room the digest keeps for teammates' sessions
+	digestBodyMin = 400
+	// askLockClass namespaces the advisory locks that make "the same open question" checks
+	// race-free per (asker, recipient, question).
+	askLockClass = 0x74780001
+	// knowledgeLockClass: the same for "this decision is already recorded in the repository"
+	knowledgeLockClass = 0x74780002
+	// txAttempts bounds retries of a transaction that hit a deadlock or serialization failure.
+	txAttempts = 4
+	// updatesShown: a prompt lists at most this many new team events (the rest are counted)
+	updatesShown = 6
+	// updatesCounted caps the count of omitted events (a session resumed after a long pause)
+	updatesCounted = 500
+)
+
+// Config tunes the service.
+type Config struct {
+	// DigestChars bounds the session-start digest, inbox included (see inboxLines).
+	DigestChars int
+	// QuestionTTL: an unanswered question expires (queued_expired) after this long.
+	QuestionTTL time.Duration
+	// MaxHops bounds chains of questions asked while answering other questions.
+	MaxHops int
+	// SessionIdle: an active session without events for this long is closed by Sweep. Some
+	// agents have no reliable session-end signal (Hermes ends per turn, Codex may be killed).
+	SessionIdle time.Duration
+}
+
+// DefaultConfig returns the defaults.
+func DefaultConfig() Config {
+	return Config{DigestChars: 2500, QuestionTTL: 24 * time.Hour, MaxHops: 4, SessionIdle: 2 * time.Hour}
+}
+
+// Service implements the API on a Postgres pool.
+type Service struct {
+	pool *pgxpool.Pool
+	cfg  Config
+	now  func() time.Time
+}
+
+// New returns a service. Zero config fields take defaults.
+func New(pool *pgxpool.Pool, cfg Config) *Service {
+	d := DefaultConfig()
+	if cfg.DigestChars <= 0 {
+		cfg.DigestChars = d.DigestChars
+	}
+	if cfg.QuestionTTL <= 0 {
+		cfg.QuestionTTL = d.QuestionTTL
+	}
+	if cfg.MaxHops <= 0 {
+		cfg.MaxHops = d.MaxHops
+	}
+	if cfg.SessionIdle <= 0 {
+		cfg.SessionIdle = d.SessionIdle
+	}
+	return &Service{pool: pool, cfg: cfg, now: time.Now}
+}
+
+// Error carries an HTTP status for the API layer.
+type Error struct {
+	Status int
+	Msg    string
+}
+
+func (e *Error) Error() string { return e.Msg }
+
+func errf(status int, format string, a ...any) error {
+	return &Error{Status: status, Msg: fmt.Sprintf(format, a...)}
+}
+
+// StatusOf maps an error to an HTTP status.
+func StatusOf(err error) int {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Status
+	}
+	return http.StatusInternalServerError
+}
+
+type db interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// tx runs fn in a transaction. Writers run concurrently: correctness rests on row locks,
+// unique keys and transaction-ordered cursors (see updates), not on a global lock. A
+// transaction aborted by a deadlock or a serialization failure is retried as a whole.
+func (s *Service) tx(ctx context.Context, fn func(tx pgx.Tx) error) error {
+	for attempt := 1; ; attempt++ {
+		err := pgx.BeginFunc(ctx, s.pool, fn)
+		var pe *pgconn.PgError
+		if attempt < txAttempts && errors.As(err, &pe) && (pe.Code == "40P01" || pe.Code == "40001") {
+			continue
+		}
+		return err
+	}
+}
+
+func checkActor(a *api.Actor) error {
+	a.Name = clip(a.Name, 120)
+	a.Email = clip(a.Email, 200)
+	a.Host = clip(a.Host, 120)
+	a.Agent = clip(a.Agent, 40)
+	if a.Key() == "" {
+		return errf(http.StatusBadRequest, "actor.name or actor.email required")
+	}
+	return nil
+}
+
+func (s *Service) touchPerson(ctx context.Context, q db, a api.Actor) error {
+	_, err := q.Exec(ctx, `INSERT INTO people(user_key,name,email,host,agent) VALUES ($1,$2,$3,$4,$5)
+		ON CONFLICT (user_key) DO UPDATE SET
+		  name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE people.name END,
+		  email=CASE WHEN excluded.email<>'' THEN excluded.email ELSE people.email END,
+		  host=excluded.host, agent=excluded.agent, last_seen=now()`,
+		a.Key(), a.Display(), strings.ToLower(a.Email), a.Host, a.Agent)
+	return err
+}
+
+// ---------------------------------------------------------------- sessions
+
+type session struct {
+	ID, UserKey, UserName, Agent, Host, Repo, Task, Cwd, Goal, Plan, Progress, Status string
+	StartedAt, HeartbeatAt                                                            time.Time
+	EndedAt                                                                           *time.Time
+	EventCursor                                                                       int64
+	CursorTx                                                                          string
+	SeenTx                                                                            []string
+	Turns                                                                             int
+}
+
+const sessionCols = `id,user_key,user_name,agent,host,repo,task,cwd,goal,plan,progress,status,
+	started_at,heartbeat_at,ended_at,event_cursor,cursor_tx::text,seen_tx::text[],turns`
+
+func scanSession(row pgx.Row) (*session, error) {
+	var x session
+	err := row.Scan(&x.ID, &x.UserKey, &x.UserName, &x.Agent, &x.Host, &x.Repo, &x.Task, &x.Cwd, &x.Goal,
+		&x.Plan, &x.Progress, &x.Status, &x.StartedAt, &x.HeartbeatAt, &x.EndedAt, &x.EventCursor, &x.CursorTx, &x.SeenTx, &x.Turns)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return &x, err
+}
+
+func (s *Service) live(x *session) bool {
+	return x != nil && x.Status == "active" && s.now().Sub(x.HeartbeatAt) < liveWindow
+}
+
+func (s *Service) getSession(ctx context.Context, q db, id string, lock bool) (*session, error) {
+	sql := "SELECT " + sessionCols + " FROM sessions WHERE id=$1"
+	if lock {
+		sql += " FOR UPDATE"
+	}
+	return scanSession(q.QueryRow(ctx, sql, id))
+}
+
+// ownSession returns the actor's session, locked for this transaction, registering it on
+// first sight (hooks may be installed mid-session, and any event may be the first one the
+// server sees). With create, one upsert finds or creates the row and refreshes its heartbeat.
+func (s *Service) ownSession(ctx context.Context, q db, ev *api.Event, create bool) (*session, bool, error) {
+	sid := clip(ev.SessionID, 128)
+	if sid == "" {
+		return nil, false, errf(http.StatusBadRequest, "session_id required")
+	}
+	if !create {
+		x, err := s.getSession(ctx, q, sid, true)
+		if err != nil || x == nil {
+			return nil, false, err
+		}
+		if x.UserKey != ev.Actor.Key() {
+			return nil, false, errf(http.StatusForbidden, "session belongs to another user")
+		}
+		return x, true, nil
+	}
+	// a new session starts reading the feed at its end: no replay of history (see updates)
+	var x session
+	var inserted bool
+	err := q.QueryRow(ctx, `WITH h AS MATERIALIZED (SELECT pg_snapshot_xmin(pg_current_snapshot()) AS horizon)
+		INSERT INTO sessions(id,user_key,user_name,agent,host,repo,task,cwd,cursor_tx,event_cursor,seen_tx)
+		SELECT $1,$2,$3,$4,$5,$6,$7,$8,h.horizon,0,
+		  ARRAY(SELECT DISTINCT tx FROM events WHERE repo=$6 AND tx >= h.horizon) FROM h
+		ON CONFLICT (id) DO UPDATE SET heartbeat_at=now() WHERE sessions.user_key=excluded.user_key
+		RETURNING `+sessionCols+`, xmax=0`,
+		sid, ev.Actor.Key(), ev.Actor.Display(), ev.Actor.Agent, ev.Actor.Host,
+		clip(ev.Repo, 200), clip(ev.Task, 200), redact.String(clip(ev.Cwd, 500))).Scan(
+		&x.ID, &x.UserKey, &x.UserName, &x.Agent, &x.Host, &x.Repo, &x.Task, &x.Cwd, &x.Goal,
+		&x.Plan, &x.Progress, &x.Status, &x.StartedAt, &x.HeartbeatAt, &x.EndedAt, &x.EventCursor, &x.CursorTx, &x.SeenTx, &x.Turns,
+		&inserted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// the row exists and the upsert's WHERE rejected it: another user's session
+		return nil, false, errf(http.StatusForbidden, "session belongs to another user")
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return &x, !inserted, nil
+}
+
+func (s *Service) addEvent(ctx context.Context, q db, sid, userKey, userName, repo, task, kind, text string,
+	meta map[string]any) (int64, error) {
+	text = redact.String(text)
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	mj, _ := json.Marshal(redact.Any(meta))
+	// turn summaries and subagent results are also search documents for team_ask
+	src := map[string]string{"turn": "summary", "subagent": "subagent"}[kind]
+	var id int64
+	err := q.QueryRow(ctx, `WITH e AS (INSERT INTO events(session_id,user_key,user_name,repo,task,kind,text,meta)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id),
+		d AS (INSERT INTO docs(user_key,repo,source,ref,text) SELECT $2,$4,$9,e.id::text,$7 FROM e WHERE $9<>'')
+		SELECT id FROM e`, sid, userKey, userName, repo, task, kind, text, mj, src).Scan(&id)
+	return id, err
+}
+
+func (s *Service) addDoc(ctx context.Context, q db, userKey, repo, source, ref, text string) error {
+	_, err := q.Exec(ctx, "INSERT INTO docs(user_key,repo,source,ref,text) VALUES ($1,$2,$3,$4,$5)",
+		userKey, repo, source, ref, text)
+	return err
+}
+
+// decisionLabelRx: a leading "Decision:" label, which a quoted or extracted line keeps.
+var decisionLabelRx = regexp.MustCompile(`^(?:decision|решение)\s*:\s*`)
+
+// decisionKey is the normalised text that identifies a decision within a repository. Keep in
+// step with the backfill in migration 2.
+func decisionKey(text string) string { return decisionLabelRx.ReplaceAllString(norm(text), "") }
+
+// knowledgeText is the stored form of a decision text.
+func knowledgeText(text string) string { return redact.String(clip(text, 800)) }
+
+// addKnowledge stores a decision with its search document and feed event in one statement.
+// A decision whose normalised text is already recorded in the repository, by anyone, stores
+// nothing and returns 0: the first author stays the author. An advisory lock per (repository,
+// normalised text) makes the check and the insert atomic between concurrent writers.
+func (s *Service) addKnowledge(ctx context.Context, q db, key, name, repo, task, sid, kind, text string) (int64, error) {
+	text = knowledgeText(text)
+	nk := decisionKey(text)
+	if _, err := q.Exec(ctx, "SELECT pg_advisory_xact_lock($1::int4, hashtext($2))",
+		knowledgeLockClass, repo+"\n"+nk); err != nil {
+		return 0, err
+	}
+	var id int64
+	err := q.QueryRow(ctx, `WITH k AS (INSERT INTO knowledge(user_key,user_name,repo,task,session_id,kind,text,norm_key)
+		SELECT $1,$2,$3,$4,$5,$6,$7,$9
+		WHERE NOT EXISTS (SELECT 1 FROM knowledge WHERE repo=$3 AND norm_key=$9)
+		ON CONFLICT (user_key,repo,text) DO NOTHING RETURNING id),
+		d AS (INSERT INTO docs(user_key,repo,source,ref,text) SELECT $1,$3,$6,k.id::text,$7 FROM k),
+		e AS (INSERT INTO events(session_id,user_key,user_name,repo,task,kind,text)
+		      SELECT $5,$1,$2,$3,$4,'knowledge',$8 FROM k)
+		SELECT id FROM k`,
+		key, name, repo, task, sid, kind, text, redact.String("["+kind+"] "+text), nk).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
+// ---------------------------------------------------------------- events
+
+// HandleEvent records a neutral event and returns the context to inject, if any.
+func (s *Service) HandleEvent(ctx context.Context, ev api.Event) (api.EventResponse, error) {
+	if !slices.Contains(api.EventTypes, ev.Type) {
+		return api.EventResponse{}, errf(http.StatusBadRequest, "unknown event type %q", ev.Type)
+	}
+	if err := checkActor(&ev.Actor); err != nil {
+		return api.EventResponse{}, err
+	}
+	ev.EventID = clip(ev.EventID, 128)
+	ev.Repo = clip(ev.Repo, 200)
+	ev.Task = clip(ev.Task, 200)
+	if ev.Type == api.SubagentDone && strings.TrimSpace(ev.AgentType) == "" {
+		// internal helpers (e.g. prompt suggestions) carry no agent type: not team-relevant
+		return api.EventResponse{Ignored: true}, nil
+	}
+	var resp api.EventResponse
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		if ev.EventID != "" {
+			body, _ := json.Marshal(ev)
+			hash := sha(string(body))
+			tag, err := tx.Exec(ctx, "INSERT INTO client_events(event_id,req_hash) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+				ev.EventID, hash)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				var old string
+				var raw []byte
+				if err := tx.QueryRow(ctx, "SELECT req_hash, response FROM client_events WHERE event_id=$1",
+					ev.EventID).Scan(&old, &raw); err != nil {
+					return err
+				}
+				if old != hash {
+					return errf(http.StatusConflict, "event_id %q was already used for a different event", ev.EventID)
+				}
+				if len(raw) > 0 {
+					_ = json.Unmarshal(raw, &resp)
+				}
+				resp.Duplicate = true
+				return nil
+			}
+		}
+		r, err := s.dispatch(ctx, tx, &ev)
+		if err != nil {
+			return err
+		}
+		resp = r
+		// the person row is shared by all of a user's sessions: lock it last, briefly
+		if err := s.touchPerson(ctx, tx, ev.Actor); err != nil {
+			return err
+		}
+		if ev.EventID != "" {
+			raw, _ := json.Marshal(resp)
+			_, err = tx.Exec(ctx, "UPDATE client_events SET response=$2 WHERE event_id=$1", ev.EventID, raw)
+		}
+		return err
+	})
+	return resp, err
+}
+
+func (s *Service) dispatch(ctx context.Context, tx pgx.Tx, ev *api.Event) (api.EventResponse, error) {
+	switch ev.Type {
+	case api.SessionStart:
+		return s.sessionStart(ctx, tx, ev)
+	case api.Prompt:
+		return s.prompt(ctx, tx, ev)
+	case api.SubagentDone:
+		return s.subagentDone(ctx, tx, ev)
+	case api.TurnEnd:
+		return s.turnEnd(ctx, tx, ev)
+	case api.SessionEnd:
+		return s.sessionEnd(ctx, tx, ev)
+	case api.Decision:
+		sid := ""
+		if ev.SessionID != "" {
+			x, _, err := s.ownSession(ctx, tx, ev, true)
+			if err != nil {
+				return api.EventResponse{}, err
+			}
+			sid = x.ID
+		}
+		_, err := s.remember(ctx, tx, ev.Actor, ev.Repo, ev.Task, sid, ev.Kind, ev.Text)
+		return api.EventResponse{}, err
+	}
+	return api.EventResponse{}, errf(http.StatusBadRequest, "unknown event type %q", ev.Type)
+}
+
+func (s *Service) sessionStart(ctx context.Context, tx pgx.Tx, ev *api.Event) (api.EventResponse, error) {
+	x, existed, err := s.ownSession(ctx, tx, ev, true)
+	if err != nil {
+		return api.EventResponse{}, err
+	}
+	source := clip(ev.Source, 40)
+	if source == "" {
+		source = "startup"
+	}
+	if existed {
+		// resume/compact: the conversation already holds the earlier digest -> only what is new
+		if _, err := tx.Exec(ctx, "UPDATE sessions SET status='active', heartbeat_at=now(), ended_at=NULL WHERE id=$1",
+			x.ID); err != nil {
+			return api.EventResponse{}, err
+		}
+		if _, err := s.addEvent(ctx, tx, x.ID, x.UserKey, x.UserName, x.Repo, x.Task, "session_start",
+			fmt.Sprintf("%s resumed a session (%s)", x.UserName, source), nil); err != nil {
+			return api.EventResponse{}, err
+		}
+		text, err := s.updates(ctx, tx, x)
+		return api.EventResponse{Context: text}, err
+	}
+	if _, err := s.addEvent(ctx, tx, x.ID, x.UserKey, x.UserName, x.Repo, x.Task, "session_start",
+		fmt.Sprintf("%s started a session (%s)", x.UserName, source), nil); err != nil {
+		return api.EventResponse{}, err
+	}
+	text, err := s.digest(ctx, tx, x)
+	return api.EventResponse{Context: text}, err
+}
+
+func (s *Service) prompt(ctx context.Context, tx pgx.Tx, ev *api.Event) (api.EventResponse, error) {
+	x, _, err := s.ownSession(ctx, tx, ev, true)
+	if err != nil {
+		return api.EventResponse{}, err
+	}
+	text := redact.String(ev.Text)
+	goal, plan := x.Goal, x.Plan
+	if strings.TrimSpace(text) != "" && !strings.HasPrefix(strings.TrimLeft(text, " \t\n"), notificationPrefix) {
+		if goal == "" {
+			goal = clip(strings.SplitN(strings.TrimSpace(text), "\n", 2)[0], 300)
+		}
+		if p := extractPlan(text); p != "" {
+			plan = clip(p, 500)
+		}
+		if _, err := s.addEvent(ctx, tx, x.ID, x.UserKey, x.UserName, x.Repo, x.Task, "prompt", oneLine(text, 200), nil); err != nil {
+			return api.EventResponse{}, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE sessions SET turns=turns+1, goal=$2, plan=$3, heartbeat_at=now(),
+		status='active', ended_at=NULL WHERE id=$1`, x.ID, goal, plan); err != nil {
+		return api.EventResponse{}, err
+	}
+	out, err := s.updates(ctx, tx, x)
+	return api.EventResponse{Context: out}, err
+}
+
+func (s *Service) subagentDone(ctx context.Context, tx pgx.Tx, ev *api.Event) (api.EventResponse, error) {
+	x, _, err := s.ownSession(ctx, tx, ev, true)
+	if err != nil {
+		return api.EventResponse{}, err
+	}
+	text := clip(ev.AgentType, 60) + ": " + clip(redact.String(ev.Text), 700)
+	// ownSession already refreshed the heartbeat
+	_, err = s.addEvent(ctx, tx, x.ID, x.UserKey, x.UserName, x.Repo, x.Task, "subagent", text,
+		map[string]any{"agent_id": ev.AgentID})
+	return api.EventResponse{}, err
+}
+
+func (s *Service) turnEnd(ctx context.Context, tx pgx.Tx, ev *api.Event) (api.EventResponse, error) {
+	x, _, err := s.ownSession(ctx, tx, ev, true)
+	if err != nil {
+		return api.EventResponse{}, err
+	}
+	msg := redact.String(ev.Text)
+	if strings.TrimSpace(msg) != "" {
+		plan := x.Plan
+		if p := extractPlan(msg); p != "" {
+			plan = clip(p, 500)
+		}
+		if _, err := tx.Exec(ctx, "UPDATE sessions SET progress=$2, plan=$3 WHERE id=$1",
+			x.ID, clip(msg, 600), plan); err != nil {
+			return api.EventResponse{}, err
+		}
+		if _, err := s.addEvent(ctx, tx, x.ID, x.UserKey, x.UserName, x.Repo, x.Task, "turn", clip(msg, 800), nil); err != nil {
+			return api.EventResponse{}, err
+		}
+		if err := s.extractDecisions(ctx, tx, x, msg); err != nil {
+			return api.EventResponse{}, err
+		}
+	}
+	if ev.Transcript != "" {
+		if err := s.saveTranscript(ctx, tx, x, ev.Transcript); err != nil {
+			return api.EventResponse{}, err
+		}
+	}
+	return api.EventResponse{}, nil
+}
+
+// extractDecisions records "Decision: ..." lines of a final message. A line that matches a
+// decision already recorded in the repository (by anyone: sessions quote each other) or
+// starts like one of the author's own decisions is not recorded again.
+func (s *Service) extractDecisions(ctx context.Context, tx pgx.Tx, x *session, msg string) error {
+	lines := extractDecisions(msg)
+	if len(lines) == 0 {
+		return nil
+	}
+	keys := make([]string, len(lines))
+	prefixes := make([]string, len(lines))
+	for i, line := range lines {
+		keys[i] = decisionKey(knowledgeText(line))
+		prefixes[i] = prefix(keys[i], 40)
+	}
+	rows, err := tx.Query(ctx, `SELECT norm_key, user_key=$3 FROM knowledge WHERE repo=$1
+		AND (norm_key = ANY($2) OR (user_key=$3 AND left(norm_key, 40) = ANY($4)))`, x.Repo, keys, x.UserKey, prefixes)
+	if err != nil {
+		return err
+	}
+	type known struct {
+		Key string
+		Own bool
+	}
+	found, err := pgx.CollectRows(rows, pgx.RowToStructByPos[known])
+	if err != nil {
+		return err
+	}
+	seenKey, seenPrefix := map[string]bool{}, map[string]bool{}
+	for _, k := range found {
+		seenKey[k.Key] = true
+		if k.Own {
+			seenPrefix[prefix(k.Key, 40)] = true
+		}
+	}
+	for i, line := range lines {
+		if seenKey[keys[i]] || seenPrefix[prefixes[i]] {
+			continue
+		}
+		seenKey[keys[i]], seenPrefix[prefixes[i]] = true, true
+		if _, err := s.addKnowledge(ctx, tx, x.UserKey, x.UserName, x.Repo, x.Task, x.ID, "decision", line); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) sessionEnd(ctx context.Context, tx pgx.Tx, ev *api.Event) (api.EventResponse, error) {
+	x, _, err := s.ownSession(ctx, tx, ev, false)
+	if err != nil || x == nil {
+		return api.EventResponse{}, err
+	}
+	if _, err := tx.Exec(ctx, "UPDATE sessions SET status='ended', ended_at=now() WHERE id=$1", x.ID); err != nil {
+		return api.EventResponse{}, err
+	}
+	if ev.Transcript != "" {
+		if err := s.saveTranscript(ctx, tx, x, ev.Transcript); err != nil {
+			return api.EventResponse{}, err
+		}
+	}
+	_, err = s.addEvent(ctx, tx, x.ID, x.UserKey, x.UserName, x.Repo, x.Task, "session_end",
+		fmt.Sprintf("%s closed a session (%s)", x.UserName, clip(ev.Reason, 40)), nil)
+	return api.EventResponse{}, err
+}
+
+var turnSplit = func(text string) []string {
+	// chunks start at "USER: " / "ASSISTANT: " line prefixes
+	var chunks []string
+	var cur strings.Builder
+	for _, line := range strings.SplitAfter(text, "\n") {
+		if (strings.HasPrefix(line, "USER: ") || strings.HasPrefix(line, "ASSISTANT: ")) && cur.Len() > 0 {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+		}
+		cur.WriteString(line)
+	}
+	if cur.Len() > 0 {
+		chunks = append(chunks, cur.String())
+	}
+	return chunks
+}
+
+func (s *Service) saveTranscript(ctx context.Context, tx pgx.Tx, x *session, text string) error {
+	text = tail(redact.String(text), transcriptLimit)
+	var chunks []string
+	for _, chunk := range turnSplit(text) {
+		if strings.TrimSpace(chunk) != "" {
+			chunks = append(chunks, clip(chunk, 1500))
+		}
+	}
+	// replace the transcript and its search chunks in one round trip
+	_, err := tx.Exec(ctx, `WITH t AS (INSERT INTO transcripts(session_id,user_key,repo,text) VALUES ($1,$2,$3,$4)
+		ON CONFLICT (session_id) DO UPDATE SET text=excluded.text, updated_at=now()),
+		del AS (DELETE FROM docs WHERE source='transcript' AND ref=$1)
+		INSERT INTO docs(user_key,repo,source,ref,text) SELECT $2,$3,'transcript',$1,c FROM unnest($5::text[]) c`,
+		x.ID, x.UserKey, x.Repo, text, chunks)
+	return err
+}
+
+// ---------------------------------------------------------------- digests
+
+func (s *Service) digest(ctx context.Context, tx pgx.Tx, x *session) (string, error) {
+	now := s.now()
+	// teammates' recent sessions with their latest subagent results, in one query
+	rows, err := tx.Query(ctx, "SELECT "+sessionCols+`, ARRAY(SELECT e.text FROM events e
+		WHERE e.session_id=sessions.id AND e.kind='subagent' ORDER BY e.id DESC LIMIT 3)
+		FROM sessions WHERE repo=$1 AND user_key<>$2
+		AND heartbeat_at > now() - make_interval(hours => $3) ORDER BY heartbeat_at DESC LIMIT 5`,
+		x.Repo, x.UserKey, recentHours)
+	if err != nil {
+		return "", err
+	}
+	type other struct {
+		*session
+		subs []string
+	}
+	others, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (other, error) {
+		var o session
+		var subs []string
+		err := r.Scan(&o.ID, &o.UserKey, &o.UserName, &o.Agent, &o.Host, &o.Repo, &o.Task, &o.Cwd, &o.Goal,
+			&o.Plan, &o.Progress, &o.Status, &o.StartedAt, &o.HeartbeatAt, &o.EndedAt, &o.EventCursor, &o.CursorTx,
+			&o.SeenTx, &o.Turns, &subs)
+		return other{&o, subs}, err
+	})
+	if err != nil {
+		return "", err
+	}
+	repo := x.Repo
+	if repo == "" {
+		repo = "-"
+	}
+	lines := []string{
+		fmt.Sprintf("[teamx] Team activity in repository %s over the last %d h (you are %s).", repo, recentHours, x.UserName),
+		"Teammates' sessions:",
+	}
+	if len(others) == 0 {
+		lines = append(lines, "- none")
+	}
+	for _, o := range others {
+		state := "live"
+		if !s.live(o.session) {
+			t := o.HeartbeatAt
+			if o.EndedAt != nil {
+				t = *o.EndedAt
+			}
+			state = "closed " + ago(now, t)
+		}
+		task := o.Task
+		if task == "" {
+			task = "-"
+		}
+		goal := oneLine(o.Goal, 220)
+		if goal == "" {
+			goal = "-"
+		}
+		lines = append(lines, fmt.Sprintf("- %s (%s; %s session %s, %s, task %s)", o.UserName, o.UserKey, orDash(o.Agent),
+			prefix(o.ID, 8), state, task))
+		lines = append(lines, "  goal: "+goal)
+		if o.Plan != "" {
+			lines = append(lines, "  plan: "+oneLine(o.Plan, 260))
+		}
+		if o.Progress != "" {
+			lines = append(lines, "  latest result: "+oneLine(o.Progress, 300))
+		}
+		for _, t := range o.subs {
+			lines = append(lines, "  subagent result: "+oneLine(t, 220))
+		}
+	}
+	krows, err := tx.Query(ctx, "SELECT user_name, text, ts FROM knowledge WHERE repo=$1 ORDER BY id DESC LIMIT 6", x.Repo)
+	if err != nil {
+		return "", err
+	}
+	type kn struct {
+		User, Text string
+		TS         time.Time
+	}
+	ks, err := pgx.CollectRows(krows, func(r pgx.CollectableRow) (kn, error) {
+		var k kn
+		err := r.Scan(&k.User, &k.Text, &k.TS)
+		return k, err
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(ks) > 0 {
+		lines = append(lines, "Decisions and findings in this repository:")
+		for _, k := range ks {
+			lines = append(lines, fmt.Sprintf("- [%s, %s] %s", k.User, ago(now, k.TS), oneLine(k.Text, 220)))
+		}
+	}
+	foot := []string{"Team MCP tools: team_now, team_ask(to_user, question), team_reply(question_id, answer), " +
+		"team_remember(text), team_inbox. State your goal and plan explicitly; write decisions as a line \"Decision: ...\"."}
+	// questions to me and outcomes of my questions are capped in count and length and are
+	// counted against the bound; the rest of the digest gets what is left (at least 400)
+	inbox, err := s.inboxLines(ctx, tx, x.UserKey, true, s.cfg.DigestChars-len(strings.Join(foot, "\n"))-digestBodyMin)
+	if err != nil {
+		return "", err
+	}
+	fixed := len(strings.Join(append(inbox, foot...), "\n")) + 2
+	room := max(s.cfg.DigestChars-fixed, digestBodyMin)
+	body := strings.Join(lines, "\n")
+	if len(body) > room {
+		body = clipBytes(body, room-16) + "\n…(truncated)"
+	}
+	return strings.Join(append(append([]string{body}, inbox...), foot...), "\n"), nil
+}
+
+func clipBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !isRuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func isRuneStart(b byte) bool { return b&0xC0 != 0x80 }
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// inboxLines lists questions addressed to user and outcomes of user's own questions.
+//
+// all=true (session start) lists the open questions; otherwise only those not delivered
+// yet. At most inboxShown items per section are shown, the newest, each cut to
+// inboxQuestionRunes or inboxAnswerRunes, while their lines fit into budget bytes (the first item is always shown);
+// a closing line counts what was left out and points to team_inbox for the full text. One UPDATE expires overdue questions, claims fresh questions and unseen outcomes; a
+// concurrent claim of the same row re-checks the WHERE clause after the row lock, so two
+// parallel sessions of one user never both receive the same item.
+func (s *Service) inboxLines(ctx context.Context, tx pgx.Tx, user string, all bool, budget int) ([]string, error) {
+	type q struct {
+		ID                     int64
+		From, Question, Answer string
+		Status                 string
+		Hops                   int
+		ToMe                   bool
+	}
+	rows, err := tx.Query(ctx, `UPDATE inbox SET
+		  status = CASE WHEN status IN ('pending','delivered') AND expires_at < now() THEN 'expired'
+		                WHEN status = 'pending' AND to_user = $1 THEN 'delivered' ELSE status END,
+		  delivered_at = CASE WHEN status = 'pending' AND to_user = $1 AND expires_at >= now() THEN now()
+		                ELSE delivered_at END,
+		  outcome_seen = CASE WHEN from_user = $1 AND (status IN ('answered','expired') OR expires_at < now()) THEN true
+		                ELSE outcome_seen END
+		WHERE (to_user = $1 AND status = 'pending')
+		   OR (to_user = $1 AND status IN ('pending','delivered') AND expires_at < now())
+		   OR (from_user = $1 AND status IN ('pending','delivered') AND expires_at < now())
+		   OR (from_user = $1 AND NOT outcome_seen AND status IN ('answered','expired'))
+		RETURNING id,
+		  CASE WHEN to_user = $1 THEN from_name || ' (' || from_user || ')' ELSE to_name || ' (' || to_user || ')' END,
+		  question, COALESCE(answer,''), status, hops, to_user = $1`, user)
+	if err != nil {
+		return nil, err
+	}
+	claimed, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (q, error) {
+		var x q
+		err := r.Scan(&x.ID, &x.From, &x.Question, &x.Answer, &x.Status, &x.Hops, &x.ToMe)
+		return x, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	var qs, outs []q
+	for _, x := range claimed {
+		switch {
+		case x.ToMe && x.Status == "delivered":
+			qs = append(qs, x)
+		case !x.ToMe:
+			outs = append(outs, x)
+		}
+	}
+	qTotal := len(qs)
+	if all {
+		rows, err := tx.Query(ctx, `SELECT id, from_name || ' (' || from_user || ')', question, '', status, hops, true,
+			count(*) OVER () FROM inbox WHERE to_user=$1 AND status IN ('pending','delivered') ORDER BY id DESC LIMIT $2`,
+			user, inboxShown)
+		if err != nil {
+			return nil, err
+		}
+		qTotal = 0
+		if qs, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (q, error) {
+			var x q
+			err := r.Scan(&x.ID, &x.From, &x.Question, &x.Answer, &x.Status, &x.Hops, &x.ToMe, &qTotal)
+			return x, err
+		}); err != nil {
+			return nil, err
+		}
+	}
+	newest := func(xs []q) []q {
+		slices.SortFunc(xs, func(a, b q) int { return cmp.Compare(a.ID, b.ID) })
+		return xs[max(len(xs)-inboxShown, 0):]
+	}
+	qs, outTotal := newest(qs), len(outs)
+	outs = newest(outs)
+	var out []string
+	used, shown, cut := 0, 0, false
+	// add keeps the newest items that fit, listed oldest first
+	add := func(head string, items []string) int {
+		n, size := 0, len(head)+1
+		for i := len(items) - 1; i >= 0; i-- {
+			if shown+n > 0 && used+size+len(items[i])+1 > budget {
+				break
+			}
+			size += len(items[i]) + 1
+			n++
+		}
+		if n > 0 {
+			out = append(append(out, head), items[len(items)-n:]...)
+			used += size
+			shown += n
+		}
+		return n
+	}
+	budget -= inboxNoteReserve
+	short := func(s string, n int) string {
+		c := clip(s, n)
+		cut = cut || c != strings.TrimSpace(strings.ReplaceAll(s, "\r", ""))
+		return indent(c, "  ")
+	}
+	var qLines, oLines []string
+	for _, x := range qs {
+		qLines = append(qLines, fmt.Sprintf("- question #%d from %s: %s\n  -> team_reply(question_id=%d, answer=...)",
+			x.ID, x.From, short(x.Question, inboxQuestionRunes), x.ID))
+	}
+	for _, x := range outs {
+		if x.Status == "answered" {
+			oLines = append(oLines, fmt.Sprintf("- #%d %s answered \"%s\":\n  %s", x.ID, x.From,
+				oneLine(x.Question, 160), short(x.Answer, inboxAnswerRunes)))
+		} else {
+			oLines = append(oLines, fmt.Sprintf("- #%d to %s \"%s\": queued_expired (no live answer in time; "+
+				"only the stored-context answer stands; a late reply will still be delivered)",
+				x.ID, x.From, oneLine(x.Question, 160)))
+		}
+	}
+	// questions to me go first: they wait for an answer
+	qOmitted := qTotal - add("Questions to you from teammates (answer with the team_reply tool):", qLines)
+	oOmitted := outTotal - add("Outcomes of your questions to teammates:", oLines)
+	if qOmitted > 0 || oOmitted > 0 || cut {
+		var parts []string
+		if qOmitted > 0 {
+			parts = append(parts, fmt.Sprintf("%d more questions to you", qOmitted))
+		}
+		if oOmitted > 0 {
+			parts = append(parts, fmt.Sprintf("%d more outcomes of your questions", oOmitted))
+		}
+		if cut {
+			parts = append(parts, "long texts cut")
+		}
+		out = append(out, "- ("+strings.Join(parts, "; ")+": the team_inbox tool shows them in full)")
+	}
+	return out, nil
+}
+
+// updates is the incremental context for a prompt: only what is new since the session's
+// cursor; empty when there is nothing.
+//
+// Writers commit concurrently, so event ids do not become visible in id order and a plain
+// "id > last seen" cursor could skip an event committed late with a smaller id. The cursor
+// is (cursor_tx, event_cursor) plus seen_tx, all advanced in the same statement that reads:
+//   - every visible event after (cursor_tx, event_cursor) whose transaction is not in
+//     seen_tx is new;
+//   - the new cursor_tx is the snapshot xmin: every transaction older than it has finished,
+//     so all its events were visible to this read;
+//   - seen_tx keeps the transactions at or above the new cursor_tx that have been delivered
+//     (normally a handful: those committed while an older transaction was still running).
+//
+// An event therefore reaches a session exactly once, as soon as it is committed.
+func (s *Service) updates(ctx context.Context, tx pgx.Tx, x *session) (string, error) {
+	type ev struct {
+		User, Kind, Text string
+		Total            int
+	}
+	// n is inlined into each use (NOT MATERIALIZED) so every part is a bounded index scan:
+	// the latest few, a capped count, and the transactions at or above the horizon
+	rows, err := tx.Query(ctx, `WITH h AS MATERIALIZED (SELECT pg_snapshot_xmin(pg_current_snapshot()) AS horizon),
+		n AS NOT MATERIALIZED (SELECT id, tx, user_name, kind, text FROM events
+		  WHERE repo=$2 AND (tx, id) > ($3::text::xid8, $4::bigint) AND tx <> ALL($5::text[]::xid8[])
+		    AND user_key<>$6 AND kind IN ('turn','subagent','knowledge','session_start','session_end')),
+		shown AS MATERIALIZED (SELECT * FROM n ORDER BY tx DESC, id DESC LIMIT $7),
+		total AS MATERIALIZED (SELECT count(*) AS c FROM (SELECT 1 FROM n ORDER BY tx DESC, id DESC LIMIT $8) z),
+		fresh AS MATERIALIZED (SELECT DISTINCT tx FROM n WHERE tx >= (SELECT horizon FROM h)),
+		adv AS (UPDATE sessions SET
+		  cursor_tx = GREATEST(sessions.cursor_tx, h.horizon),
+		  event_cursor = CASE WHEN h.horizon > sessions.cursor_tx THEN 0 ELSE sessions.event_cursor END,
+		  seen_tx = ARRAY(SELECT DISTINCT t FROM (SELECT unnest($5::text[]::xid8[]) UNION ALL SELECT tx FROM fresh) u(t)
+		                  WHERE t >= h.horizon ORDER BY t)
+		  FROM h WHERE sessions.id=$1)
+		SELECT user_name, kind, text, (SELECT c FROM total) FROM shown ORDER BY tx DESC, id DESC`,
+		x.ID, x.Repo, x.CursorTx, x.EventCursor, x.SeenTx, x.UserKey, updatesShown, updatesCounted)
+	if err != nil {
+		return "", err
+	}
+	evs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (ev, error) {
+		var e ev
+		err := r.Scan(&e.User, &e.Kind, &e.Text, &e.Total)
+		return e, err
+	})
+	if err != nil {
+		return "", err
+	}
+	slices.Reverse(evs)
+	var lines []string
+	if len(evs) > 0 {
+		repo := orDash(x.Repo)
+		lines = append(lines, fmt.Sprintf("[teamx] New in %s since your last turn:", repo))
+		if total := evs[0].Total; total >= updatesCounted {
+			lines = append(lines, fmt.Sprintf("- (%d+ earlier items omitted; team_now shows the full picture)", total-len(evs)))
+		} else if total > len(evs) {
+			lines = append(lines, fmt.Sprintf("- (%d earlier items omitted; team_now shows the full picture)", total-len(evs)))
+		}
+		for _, e := range evs {
+			lines = append(lines, fmt.Sprintf("- %s [%s] %s", e.User, e.Kind, oneLine(e.Text, 200)))
+		}
+	}
+	inbox, err := s.inboxLines(ctx, tx, x.UserKey, false, s.cfg.DigestChars)
+	if err != nil {
+		return "", err
+	}
+	if len(inbox) > 0 {
+		if len(lines) == 0 {
+			lines = append(lines, "[teamx]")
+		}
+		lines = append(lines, inbox...)
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+// ---------------------------------------------------------------- queries and actions
+
+// Now returns recent session cards, optionally filtered by repository and task.
+func (s *Service) Now(ctx context.Context, repo, task string) (api.NowResponse, error) {
+	sql := "SELECT " + sessionCols + " FROM sessions WHERE heartbeat_at > now() - make_interval(hours => $1)"
+	args := []any{recentHours}
+	if repo != "" {
+		args = append(args, repo)
+		sql += fmt.Sprintf(" AND repo=$%d", len(args))
+	}
+	if task != "" {
+		args = append(args, task)
+		sql += fmt.Sprintf(" AND task=$%d", len(args))
+	}
+	rows, err := s.pool.Query(ctx, sql+" ORDER BY heartbeat_at DESC LIMIT 30", args...)
+	if err != nil {
+		return api.NowResponse{}, err
+	}
+	defer rows.Close()
+	out := api.NowResponse{Sessions: []api.SessionCard{}}
+	now := s.now()
+	for rows.Next() {
+		x, err := scanSession(rows)
+		if err != nil {
+			return out, err
+		}
+		out.Sessions = append(out.Sessions, api.SessionCard{Session: prefix(x.ID, 8), User: x.UserName, UserKey: x.UserKey,
+			Agent: x.Agent, Repo: x.Repo, Task: x.Task, Live: s.live(x), Status: x.Status, Goal: x.Goal, Plan: x.Plan,
+			LatestResult: x.Progress, Turns: x.Turns, Heartbeat: ago(now, x.HeartbeatAt)})
+	}
+	return out, rows.Err()
+}
+
+// People lists known teammates, most recently seen first.
+func (s *Service) People(ctx context.Context) ([]api.Person, error) {
+	rows, err := s.pool.Query(ctx, "SELECT user_key,name,email,host,agent,last_seen FROM people ORDER BY last_seen DESC LIMIT 200")
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (api.Person, error) {
+		var p api.Person
+		var t time.Time
+		err := r.Scan(&p.Key, &p.Name, &p.Email, &p.Host, &p.Agent, &t)
+		p.LastSeen = t.UTC().Format(time.RFC3339)
+		return p, err
+	})
+}
+
+// Remember records a decision, finding or lesson.
+func (s *Service) Remember(ctx context.Context, r api.RememberRequest) (api.RememberResponse, error) {
+	if err := checkActor(&r.Actor); err != nil {
+		return api.RememberResponse{}, err
+	}
+	var out api.RememberResponse
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		var err error
+		out, err = s.remember(ctx, tx, r.Actor, clip(r.Repo, 200), clip(r.Task, 200), clip(r.SessionID, 128), r.Kind, r.Text)
+		if err != nil {
+			return err
+		}
+		return s.touchPerson(ctx, tx, r.Actor)
+	})
+	return out, err
+}
+
+func (s *Service) remember(ctx context.Context, tx pgx.Tx, a api.Actor, repo, task, sid, kind, text string) (api.RememberResponse, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return api.RememberResponse{}, errf(http.StatusBadRequest, "text required")
+	}
+	if !slices.Contains(api.KnowledgeKinds, kind) {
+		kind = "decision"
+	}
+	id, err := s.addKnowledge(ctx, tx, a.Key(), a.Display(), repo, task, sid, kind, text)
+	return api.RememberResponse{ID: id, Stored: id != 0}, err
+}
+
+// resolveUser maps a name, e-mail, e-mail local part or key to one known person.
+func (s *Service) resolveUser(ctx context.Context, q db, who string) (key, name string, err error) {
+	w := strings.ToLower(strings.TrimSpace(who))
+	rows, err := q.Query(ctx, `SELECT user_key, name FROM people WHERE user_key=$1 OR lower(name)=$1 OR email=$1
+		OR (email<>'' AND split_part(email,'@',1)=$1) ORDER BY (user_key=$1) DESC, last_seen DESC`, w)
+	if err != nil {
+		return "", "", err
+	}
+	type p struct{ Key, Name string }
+	ps, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (p, error) {
+		var x p
+		err := r.Scan(&x.Key, &x.Name)
+		return x, err
+	})
+	if err != nil {
+		return "", "", err
+	}
+	if len(ps) == 0 {
+		known, _ := s.People(ctx)
+		var names []string
+		for _, k := range known {
+			names = append(names, k.Name+" ("+k.Key+")")
+		}
+		return "", "", errf(http.StatusNotFound, "unknown teammate %q; known: %s", who, strings.Join(names, ", "))
+	}
+	if len(ps) > 1 && ps[0].Key != w {
+		var keys []string
+		for _, x := range ps {
+			keys = append(keys, x.Key)
+		}
+		return "", "", errf(http.StatusConflict, "%q is ambiguous: %s; use the key", who, strings.Join(keys, ", "))
+	}
+	return ps[0].Key, ps[0].Name, nil
+}
+
+func (s *Service) retrieve(ctx context.Context, q db, toUser, question, repo string) ([]api.Source, *session, error) {
+	var stems []string
+	for _, w := range wordRx.FindAllString(strings.ToLower(question), -1) {
+		st := prefix(w, 5)
+		if !slices.Contains(stems, st) {
+			stems = append(stems, st)
+		}
+	}
+	slices.Sort(stems)
+	type hit struct{ Text, Source string }
+	var hits []hit
+	if len(stems) > 0 {
+		parts := make([]string, len(stems))
+		for i, w := range stems {
+			parts[i] = w + ":*"
+		}
+		tsq := strings.Join(parts, " | ")
+		search := func(repo string) error {
+			sql := `SELECT text, source FROM docs, to_tsquery('simple', $1) q WHERE tsv @@ q AND user_key=$2`
+			// plan per call (no cached generic plan): with the query unknown the generic plan
+			// intersects the GIN index with the person's documents, ~90 ms for a broad question
+			// on 100k documents instead of ~10 ms through the person's own documents
+			args := []any{pgx.QueryExecModeExec, tsq, toUser}
+			if repo != "" {
+				sql += " AND repo=$3"
+				args = append(args, repo)
+			}
+			rows, err := q.Query(ctx, sql+" ORDER BY ts_rank(tsv, q) DESC, id DESC LIMIT 8", args...)
+			if err != nil {
+				return err
+			}
+			hits, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (hit, error) {
+				var h hit
+				err := r.Scan(&h.Text, &h.Source)
+				return h, err
+			})
+			return err
+		}
+		if err := search(repo); err != nil {
+			return nil, nil, err
+		}
+		if len(hits) == 0 && repo != "" {
+			if err := search(""); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	card, err := scanSession(q.QueryRow(ctx, "SELECT "+sessionCols+" FROM sessions WHERE user_key=$1 ORDER BY heartbeat_at DESC LIMIT 1", toUser))
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := q.Query(ctx, "SELECT text FROM knowledge WHERE user_key=$1 ORDER BY id DESC LIMIT 3", toUser)
+	if err != nil {
+		return nil, nil, err
+	}
+	decisions, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, nil, err
+	}
+	var sources []api.Source
+	if card != nil {
+		sources = append(sources, api.Source{Source: "card", Text: fmt.Sprintf("repo: %s; task: %s; goal: %s; plan: %s; latest result: %s",
+			card.Repo, card.Task, card.Goal, card.Plan, card.Progress)})
+	}
+	for _, d := range decisions {
+		sources = append(sources, api.Source{Source: "decision", Text: d})
+	}
+	seen := map[string]bool{}
+	for _, x := range sources {
+		seen[x.Text] = true
+	}
+	for _, h := range hits {
+		if !seen[h.Text] {
+			sources = append(sources, api.Source{Source: h.Source, Text: clip(h.Text, 1200)})
+			seen[h.Text] = true
+		}
+	}
+	return sources, card, nil
+}
+
+// Ask answers a question from the teammate's stored context right away (no LLM: the asking
+// agent draws its own conclusion) and queues it in the teammate's inbox for a live answer.
+func (s *Service) Ask(ctx context.Context, r api.AskRequest) (api.AskResponse, error) {
+	if err := checkActor(&r.Actor); err != nil {
+		return api.AskResponse{}, err
+	}
+	question := redact.String(strings.TrimSpace(r.Question))
+	if question == "" || strings.TrimSpace(r.ToUser) == "" {
+		return api.AskResponse{}, errf(http.StatusBadRequest, "to_user and question required")
+	}
+	question = clip(question, maxQuestionRunes)
+	repo := clip(r.Repo, 200)
+	from := r.Actor.Key()
+	var out api.AskResponse
+	// reads first, writes last: the transaction takes no transaction id (which would hold back
+	// every session's delivery horizon, see updates) while it searches
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		to, toName, err := s.resolveUser(ctx, tx, r.ToUser)
+		if err != nil {
+			return err
+		}
+		if to == from {
+			return errf(http.StatusBadRequest, "you cannot ask yourself")
+		}
+		hops := 0
+		var parent *int64
+		if r.ParentQuestionID != 0 {
+			var ph int
+			err := tx.QueryRow(ctx, "SELECT hops FROM inbox WHERE id=$1", r.ParentQuestionID).Scan(&ph)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errf(http.StatusNotFound, "no such parent question #%d", r.ParentQuestionID)
+			} else if err != nil {
+				return err
+			}
+			hops = ph + 1
+			parent = &r.ParentQuestionID
+		}
+		if hops > s.cfg.MaxHops {
+			return errf(http.StatusConflict, "max_hops: question chain is longer than %d; answer with what you know", s.cfg.MaxHops)
+		}
+		qhash := sha(norm(spaceRx.ReplaceAllString(question, " ")))
+		// the duplicate check and the insert below are atomic per (asker, recipient, question)
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1::int4, hashtext($2))",
+			askLockClass, from+"\n"+to+"\n"+qhash); err != nil {
+			return err
+		}
+		var dupID int64
+		var dupAnswer string
+		var dupExp time.Time
+		err = tx.QueryRow(ctx, `SELECT id, auto_answer, expires_at FROM inbox WHERE from_user=$1 AND to_user=$2
+			AND question_hash=$3 AND status IN ('pending','delivered') AND expires_at > now() ORDER BY id DESC LIMIT 1`,
+			from, to, qhash).Scan(&dupID, &dupAnswer, &dupExp)
+		if err == nil {
+			out = api.AskResponse{QuestionID: dupID, ToUser: to, AutoAnswer: dupAnswer, AnsweredBy: "search",
+				Sources: []api.Source{}, Duplicate: true, Hops: hops, ExpiresAt: dupExp.UTC().Format(time.RFC3339),
+				Note: fmt.Sprintf("The same question #%d is already open in %s's inbox; not asked again.", dupID, toName)}
+			return s.touchPerson(ctx, tx, r.Actor)
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		sources, card, err := s.retrieve(ctx, tx, to, question, repo)
+		if err != nil {
+			return err
+		}
+		how, answer := "search", ""
+		if len(sources) == 0 {
+			how, answer = "none", toName+" has no stored context yet."
+		} else {
+			var b strings.Builder
+			fmt.Fprintf(&b, "From %s's stored context:", toName)
+			for i, x := range sources {
+				fmt.Fprintf(&b, "\n[%d] (%s) %s", i+1, x.Source, x.Text)
+			}
+			answer = b.String()
+		}
+		answer = redact.String(answer)
+		kinds := make([]string, len(sources))
+		for i, x := range sources {
+			kinds[i] = x.Source
+		}
+		kj, _ := json.Marshal(kinds)
+		expires := s.now().Add(s.cfg.QuestionTTL)
+		var qid int64
+		if err := s.touchPerson(ctx, tx, r.Actor); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `INSERT INTO inbox(from_user,from_name,to_user,to_name,repo,question,question_hash,
+			auto_answer,auto_sources,expires_at,hops,parent_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
+			from, r.Actor.Display(), to, toName, repo, question, qhash, answer, kj, expires, hops, parent).Scan(&qid); err != nil {
+			return err
+		}
+		if _, err := s.addEvent(ctx, tx, "", from, r.Actor.Display(), repo, "", "question",
+			fmt.Sprintf("#%d %s -> %s: %s", qid, r.Actor.Display(), toName, question), nil); err != nil {
+			return err
+		}
+		if sources == nil {
+			sources = []api.Source{}
+		}
+		out = api.AskResponse{QuestionID: qid, ToUser: to, AutoAnswer: answer, AnsweredBy: how, Sources: sources,
+			RecipientSessionLive: s.live(card), Hops: hops, ExpiresAt: expires.UTC().Format(time.RFC3339),
+			Note: fmt.Sprintf("Question #%d is in %s's inbox; a live answer will reach your context on a later turn "+
+				"after they reply with team_reply. Unanswered by %s it expires (queued_expired).",
+				qid, toName, expires.UTC().Format(time.RFC3339))}
+		return nil
+	})
+	return out, err
+}
+
+// Reply answers a question addressed to the actor. The first answer stands.
+func (s *Service) Reply(ctx context.Context, r api.ReplyRequest) (api.ReplyResponse, error) {
+	if err := checkActor(&r.Actor); err != nil {
+		return api.ReplyResponse{}, err
+	}
+	answer := redact.String(strings.TrimSpace(r.Answer))
+	if answer == "" {
+		return api.ReplyResponse{}, errf(http.StatusBadRequest, "answer required")
+	}
+	answer = clip(answer, maxAnswerRunes)
+	var out api.ReplyResponse
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		var to, from, toName, fromName, repo, question, status string
+		err := tx.QueryRow(ctx, "SELECT to_user, from_user, to_name, from_name, repo, question, status FROM inbox WHERE id=$1 FOR UPDATE",
+			r.QuestionID).Scan(&to, &from, &toName, &fromName, &repo, &question, &status)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errf(http.StatusNotFound, "no such question #%d", r.QuestionID)
+		} else if err != nil {
+			return err
+		}
+		if to != r.Actor.Key() {
+			return errf(http.StatusForbidden, "question #%d is addressed to another user", r.QuestionID)
+		}
+		out = api.ReplyResponse{OK: true, QuestionID: r.QuestionID}
+		if status == "answered" {
+			out.AlreadyAnswered = true
+			return s.touchPerson(ctx, tx, r.Actor)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE inbox SET status='answered', answer=$2, answered_at=now(), outcome_seen=false
+			WHERE id=$1`, r.QuestionID, answer); err != nil {
+			return err
+		}
+		if _, err := s.addEvent(ctx, tx, "", to, toName, repo, "", "answer",
+			fmt.Sprintf("#%d %s -> %s: %s", r.QuestionID, toName, fromName, answer), nil); err != nil {
+			return err
+		}
+		if err := s.addDoc(ctx, tx, to, repo, "answer", fmt.Sprint(r.QuestionID), "Question: "+question+"\nAnswer: "+answer); err != nil {
+			return err
+		}
+		return s.touchPerson(ctx, tx, r.Actor)
+	})
+	return out, err
+}
+
+// InboxItem is one question in the inbox view.
+type InboxItem struct {
+	ID         int64      `json:"id"`
+	TS         time.Time  `json:"ts"`
+	From       string     `json:"from_user"`
+	To         string     `json:"to_user"`
+	Repo       string     `json:"repo"`
+	Question   string     `json:"question"`
+	AutoAnswer string     `json:"auto_answer"`
+	Status     string     `json:"status"`
+	Answer     *string    `json:"answer"`
+	AnsweredAt *time.Time `json:"answered_at"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+	Hops       int        `json:"hops"`
+}
+
+// Inbox lists questions to and from a user (read-only: nothing is marked delivered).
+func (s *Service) Inbox(ctx context.Context, user string) (map[string][]InboxItem, error) {
+	user = strings.ToLower(strings.TrimSpace(user))
+	out := map[string][]InboxItem{}
+	for name, col := range map[string]string{"to_me": "to_user", "from_me": "from_user"} {
+		rows, err := s.pool.Query(ctx, `SELECT id, ts, from_user, to_user, repo, question, auto_answer,
+			CASE WHEN status IN ('pending','delivered') AND expires_at < now() THEN 'expired' ELSE status END,
+			answer, answered_at, expires_at, hops FROM inbox WHERE `+col+`=$1 ORDER BY id DESC LIMIT 20`, user)
+		if err != nil {
+			return nil, err
+		}
+		items, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (InboxItem, error) {
+			var x InboxItem
+			err := r.Scan(&x.ID, &x.TS, &x.From, &x.To, &x.Repo, &x.Question, &x.AutoAnswer, &x.Status, &x.Answer,
+				&x.AnsweredAt, &x.ExpiresAt, &x.Hops)
+			return x, err
+		})
+		if err != nil {
+			return nil, err
+		}
+		if items == nil {
+			items = []InboxItem{}
+		}
+		out[name] = items
+	}
+	return out, nil
+}
+
+// FeedItem is one event of the feed.
+type FeedItem struct {
+	ID        int64     `json:"id"`
+	TS        time.Time `json:"ts"`
+	User      string    `json:"user"`
+	UserKey   string    `json:"user_key"`
+	Repo      string    `json:"repo"`
+	Task      string    `json:"task"`
+	Kind      string    `json:"kind"`
+	Text      string    `json:"text"`
+	SessionID string    `json:"session_id"`
+}
+
+// Feed returns events after a cursor (since_id: the id of the last event received), oldest
+// first, at most limit (≤500).
+//
+// Events are ordered by (transaction, id) and only events of finished transactions are
+// returned (see updates), so paging with the last id received never skips an event that
+// commits later with a smaller id. Within one transaction ids ascend. The horizon is the
+// snapshot xmin, which is cluster-wide: a new event is listed only after every older write
+// transaction in the Postgres cluster, in any database, has finished.
+func (s *Service) Feed(ctx context.Context, repo string, sinceID int64, limit int) ([]FeedItem, error) {
+	limit = min(max(limit, 1), 500)
+	// scalar subqueries (init plans) so both bounds become index conditions
+	sql := `SELECT id, ts, user_name, user_key, repo, task, kind, text, session_id FROM events
+		WHERE (tx, id) > (COALESCE((SELECT e.tx FROM events e WHERE e.id <= $1 ORDER BY e.id DESC LIMIT 1), '0'::xid8), $1)
+		  AND tx < pg_snapshot_xmin(pg_current_snapshot())`
+	args := []any{sinceID, limit}
+	if repo != "" {
+		sql += " AND repo=$3"
+		args = append(args, repo)
+	}
+	rows, err := s.pool.Query(ctx, sql+" ORDER BY tx, id LIMIT $2", args...)
+	if err != nil {
+		return nil, err
+	}
+	items, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (FeedItem, error) {
+		var x FeedItem
+		err := r.Scan(&x.ID, &x.TS, &x.User, &x.UserKey, &x.Repo, &x.Task, &x.Kind, &x.Text, &x.SessionID)
+		return x, err
+	})
+	if items == nil {
+		items = []FeedItem{}
+	}
+	return items, err
+}
+
+// Sweep expires overdue questions, closes idle sessions and forgets old client event ids.
+func (s *Service) Sweep(ctx context.Context) error {
+	if _, err := s.pool.Exec(ctx, `UPDATE sessions SET status='ended', ended_at=heartbeat_at
+		WHERE status='active' AND heartbeat_at < now() - make_interval(secs => $1)`, s.cfg.SessionIdle.Seconds()); err != nil {
+		return err
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE inbox SET status='expired' WHERE status IN ('pending','delivered')
+		AND expires_at < now()`); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, "DELETE FROM client_events WHERE ts < now() - interval '7 days'")
+	return err
+}

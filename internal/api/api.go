@@ -1,0 +1,187 @@
+// Package api holds the agent-neutral wire types shared by the server, the hook runner,
+// the MCP server and the agent adapters. Nothing here is specific to one agent.
+package api
+
+import (
+	"strings"
+)
+
+// Neutral event types. Adapters map their agent's native hooks onto these.
+const (
+	SessionStart = "session_start" // a session started or resumed; response carries the digest
+	Prompt       = "prompt"        // the user submitted a prompt; response carries new team context
+	SubagentDone = "subagent_done" // a subagent finished with a result
+	TurnEnd      = "turn_end"      // the agent finished a turn (final message, transcript excerpt)
+	SessionEnd   = "session_end"   // the session closed
+	Decision     = "decision"      // an explicit decision / finding recorded by the agent
+)
+
+// EventTypes lists every neutral event type.
+var EventTypes = []string{SessionStart, Prompt, SubagentDone, TurnEnd, SessionEnd, Decision}
+
+// Knowledge kinds accepted by Decision events and /v1/remember.
+var KnowledgeKinds = []string{"decision", "finding", "lesson"}
+
+// Actor identifies a person working through an agent on a host.
+type Actor struct {
+	Name  string `json:"name"`
+	Email string `json:"email,omitempty"`
+	Host  string `json:"host,omitempty"`
+	Agent string `json:"agent,omitempty"`
+}
+
+// Key is the stable identity of the person: the git e-mail when known, else name@host.
+func (a Actor) Key() string {
+	if e := strings.ToLower(strings.TrimSpace(a.Email)); e != "" {
+		return e
+	}
+	name := strings.TrimSpace(a.Name)
+	if name == "" {
+		return ""
+	}
+	host := strings.TrimSpace(a.Host)
+	if host == "" {
+		return strings.ToLower(name)
+	}
+	return strings.ToLower(name + "@" + host)
+}
+
+// Display is the human-readable name of the person.
+func (a Actor) Display() string {
+	if n := strings.TrimSpace(a.Name); n != "" {
+		return n
+	}
+	return a.Key()
+}
+
+// Event is one neutral session event sent by an adapter.
+type Event struct {
+	// EventID is an optional client-generated id. A retry with the same id and the same
+	// content replays the original response; the same id with other content is a conflict.
+	EventID   string `json:"event_id,omitempty"`
+	Type      string `json:"type"`
+	SessionID string `json:"session_id"`
+	Actor     Actor  `json:"actor"`
+	Repo      string `json:"repo,omitempty"`
+	Task      string `json:"task,omitempty"`
+	Cwd       string `json:"cwd,omitempty"`
+	// Source: session_start origin (startup, resume, compact, clear).
+	Source string `json:"source,omitempty"`
+	// Text: prompt text (prompt), final assistant message (turn_end, subagent_done),
+	// decision text (decision).
+	Text string `json:"text,omitempty"`
+	// Kind: knowledge kind of a decision event (decision, finding, lesson).
+	Kind      string `json:"kind,omitempty"`
+	AgentType string `json:"agent_type,omitempty"`
+	AgentID   string `json:"agent_id,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	// Transcript: scrubbed excerpt of the conversation (turn_end, session_end).
+	Transcript string `json:"transcript,omitempty"`
+}
+
+// EventResponse is the server's answer to an event.
+type EventResponse struct {
+	// Context is text to inject into the agent's context; empty when there is nothing new.
+	Context string `json:"context"`
+	Ignored bool   `json:"ignored,omitempty"`
+	// Duplicate is true when EventID was seen before and the original response is replayed.
+	Duplicate bool `json:"duplicate,omitempty"`
+}
+
+// AskRequest asks a teammate.
+type AskRequest struct {
+	Actor    Actor  `json:"actor"`
+	ToUser   string `json:"to_user"`
+	Question string `json:"question"`
+	Repo     string `json:"repo,omitempty"`
+	// ParentQuestionID links a question asked while answering another one (loop protection).
+	ParentQuestionID int64 `json:"parent_question_id,omitempty"`
+}
+
+// Source is one piece of stored context found for a question.
+type Source struct {
+	Source string `json:"source"`
+	Text   string `json:"text"`
+}
+
+// AskResponse is returned immediately; the live answer arrives later through the inbox.
+type AskResponse struct {
+	QuestionID           int64    `json:"question_id"`
+	ToUser               string   `json:"to_user"`
+	AutoAnswer           string   `json:"auto_answer"`
+	AnsweredBy           string   `json:"answered_by"` // search | none
+	Sources              []Source `json:"sources"`
+	RecipientSessionLive bool     `json:"recipient_session_live"`
+	Duplicate            bool     `json:"duplicate,omitempty"`
+	Hops                 int      `json:"hops"`
+	ExpiresAt            string   `json:"expires_at"`
+	Note                 string   `json:"note"`
+}
+
+// ReplyRequest answers a question from the inbox.
+type ReplyRequest struct {
+	Actor      Actor  `json:"actor"`
+	QuestionID int64  `json:"question_id"`
+	Answer     string `json:"answer"`
+}
+
+// ReplyResponse confirms a reply. The first answer stands: AlreadyAnswered is true when the
+// question had an answer before this call, which is then left unchanged.
+type ReplyResponse struct {
+	OK              bool  `json:"ok"`
+	QuestionID      int64 `json:"question_id"`
+	AlreadyAnswered bool  `json:"already_answered,omitempty"`
+}
+
+// RememberRequest records a decision, finding or lesson.
+type RememberRequest struct {
+	Actor     Actor  `json:"actor"`
+	Repo      string `json:"repo,omitempty"`
+	Task      string `json:"task,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Text      string `json:"text"`
+}
+
+// RememberResponse reports whether the text was stored (false for an exact duplicate).
+type RememberResponse struct {
+	ID     int64 `json:"id,omitempty"`
+	Stored bool  `json:"stored"`
+}
+
+// SessionCard is one session in the team view.
+type SessionCard struct {
+	Session      string `json:"session"`
+	User         string `json:"user"`
+	UserKey      string `json:"user_key"`
+	Agent        string `json:"agent"`
+	Repo         string `json:"repo"`
+	Task         string `json:"task"`
+	Live         bool   `json:"live"`
+	Status       string `json:"status"`
+	Goal         string `json:"goal"`
+	Plan         string `json:"plan"`
+	LatestResult string `json:"latest_result"`
+	Turns        int    `json:"turns"`
+	Heartbeat    string `json:"heartbeat"`
+}
+
+// NowResponse is the team view returned by GET /v1/now.
+type NowResponse struct {
+	Sessions []SessionCard `json:"sessions"`
+}
+
+// Person is a known teammate.
+type Person struct {
+	Key      string `json:"key"`
+	Name     string `json:"name"`
+	Email    string `json:"email,omitempty"`
+	Host     string `json:"host,omitempty"`
+	Agent    string `json:"agent,omitempty"`
+	LastSeen string `json:"last_seen"`
+}
+
+// ErrorResponse is the body of every non-2xx answer.
+type ErrorResponse struct {
+	Error string `json:"error"`
+}

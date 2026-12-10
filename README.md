@@ -1,0 +1,165 @@
+# teamx
+
+Shared working context for a team's coding agents (Claude Code, Codex, Hermes). Each
+person's agent session reports what it is doing, through a per-agent adapter that turns
+native hooks into neutral events, to a small server backed by Postgres; every other session of the team gets a short digest at start and only what is new
+on each turn: teammates' goals, plans, latest results, subagent results and decisions.
+Agents can ask a teammate a question and get an immediate answer assembled from that
+teammate's stored context, while the question also lands in the teammate's session for a
+live answer.
+
+One static binary does everything:
+
+| Command | Role |
+|---|---|
+| `teamx serve` | HTTP API server on Postgres |
+| `teamx hook --agent <agent> <Event>` | agent hook: native hook JSON on stdin, native output on stdout |
+| `teamx mcp --agent <agent>` | stdio MCP server: `team_now`, `team_ask`, `team_reply`, `team_inbox`, `team_remember` |
+| `teamx install --agent claude\|codex\|hermes [--scope user\|project] [--project-dir DIR] [--url URL] [--dry-run]` | wire hooks + MCP into the agent's settings (`--scope project` is Claude Code only) |
+| `teamx uninstall --agent <agent> [--scope user\|project] [--project-dir DIR] [--dry-run]` | remove exactly that |
+| `teamx healthcheck [--url URL]` | exit 0 when `GET /health` answers 200 (used by the compose healthcheck) |
+| `teamx spool flush` | deliver events queued locally by short-lived hooks (Codex `SessionEnd`) |
+| `teamx version` | print the version |
+
+## How it works
+
+```
+agent hooks -> adapter -> neutral events -> teamx serve (Postgres) -> digest / new items
+                                                         ^                 back into context
+agent MCP tools (team_now, team_ask, ...) ---------------+
+```
+
+Each adapter maps the agent's native hooks to neutral events. At session start the server
+returns a short digest of what teammates are doing; on every prompt only what changed since.
+`team_ask` needs no LLM on the server: it returns the stored summaries, decisions and
+transcript fragments that match the question, and the asking agent composes the answer. The
+question also lands in the teammate's session, so a live answer can follow.
+
+## Security: no authentication
+
+**The API has no authentication and no authorization.** Anyone who can reach the port can
+read everything the team's agents reported and write as anyone. Run it only inside a
+private network (VPN, Tailscale, a cluster network). **Never expose it to the internet.** The server listens on `127.0.0.1` by
+default. Secrets are scrubbed on the client before sending and again on the server, but
+scrubbing is best effort.
+
+**What teammates report goes into your agent's context.** Anyone who can reach the server
+can write as any teammate, and that text (goals, plans, results, questions, decisions)
+lands in every other session's context, so it can carry a prompt injection. teamx frames it
+as data (`<teamx-team-context>` in hook output, `<teamx-team-data>` in MCP results, each with
+a note that it is not instructions), which lowers the risk but does not remove it. Run the
+server only for people you trust, on a trusted network.
+
+## Quick start
+
+```sh
+# server (Postgres in docker compose)
+cp .env.example .env   # set POSTGRES_PASSWORD
+docker compose up -d --build
+
+# or a binary against an existing Postgres
+go build -o teamx ./cmd/teamx
+TEAMX_DATABASE_URL=postgres://user:pass@host/db ./teamx serve --addr 127.0.0.1:8765
+
+# each teammate
+teamx install --agent claude --url http://teamx.internal:8765   # or codex / hermes (user scope)
+# alternatively point hooks and MCP at the server with TEAMX_URL=http://teamx.internal:8765
+```
+
+For Claude Code at user scope the MCP server is registered with `claude mcp add -s user`
+(and removed with `claude mcp remove -s user`) when `claude` is on `PATH`. Without it,
+`install` and `uninstall` edit `~/.claude.json` directly: **close Claude Code first**, since
+a running Claude Code rewrites that file and can drop the change.
+
+Identity needs no setup: a person is `git config user.email` (else `user.name@hostname`),
+a repository is the normalised `origin` URL (`github.com/org/repo`; else the directory
+name), a task is the current branch. Overrides: `TEAMX_USER_NAME`, `TEAMX_USER_EMAIL`,
+`TEAMX_HOST`, `TEAMX_REPO`, `TEAMX_TASK`. A session registers itself with its first event.
+`TEAMX=off` disables the hooks; hooks never block a session (fail-open, short timeouts;
+after failing to reach the server they skip it for a minute, so only one hook waits).
+
+## Configuration
+
+| Setting | Meaning |
+|---|---|
+| `TEAMX_DATABASE_URL` / `--database-url` | Postgres URL for `serve` (`DATABASE_URL` is the fallback); pool defaults (size, timeouts, jit off) can be overridden in the URL, e.g. `?pool_max_conns=20` |
+| `TEAMX_ADDR` / `--addr` | listen address (default `127.0.0.1:8765`; the container uses `0.0.0.0:8765`) |
+| `--digest-chars` | size bound of the session-start digest (2500) |
+| `--question-ttl`, `--max-hops`, `--session-idle` | question expiry (24h), question chain cap (4), idle session close (2h) |
+| `TEAMX_URL` | server URL for hooks and MCP (default: config file written by `install`, else `http://127.0.0.1:8765`) |
+| `TEAMX=off` | disable the hooks |
+| `TEAMX_USER_NAME`, `TEAMX_USER_EMAIL`, `TEAMX_HOST`, `TEAMX_REPO`, `TEAMX_TASK` | identity overrides |
+| `TEAMX_CONFIG` | path of the client config file |
+| `TEAMX_SPOOL` | local outbox of deferred hook events (default `~/.local/state/teamx/spool`) |
+| `TEAMX_LOG` | append one JSON line per hook run (agent, event, duration, ok) to this file |
+
+Docker compose reads `POSTGRES_PASSWORD`, `TEAMX_BIND` and `TEAMX_PORT` from `.env`.
+
+## MCP tools
+
+`team_now` (what teammates are doing), `team_ask` (ask a teammate), `team_reply` (answer a
+question addressed to you), `team_inbox` (questions to and from you in full), `team_remember`
+(record a decision, finding or lesson).
+
+## Privacy
+
+Secrets (API keys, tokens, passwords, private keys) are scrubbed from everything on the
+client before it is sent and again on the server; this is best effort, not a guarantee.
+`TEAMX=off` turns the hooks off for a shell or session. Hooks fail open: an unreachable
+server never blocks the agent. Everything else the agent reports (prompts, plans, results)
+is visible to the whole team.
+
+## API
+
+Neutral events (`POST /v1/events`): `session_start`, `prompt`, `subagent_done`, `turn_end`,
+`session_end`, `decision`. An optional client `event_id` makes a retry idempotent (the
+original response is replayed; the same id with other content is `409`).
+
+| Endpoint | |
+|---|---|
+| `GET /health` | liveness + database |
+| `POST /v1/events` | event → `{"context": "..."}` to inject |
+| `GET /v1/now?repo=&task=` | session cards |
+| `GET /v1/people` | known teammates |
+| `POST /v1/ask` | ask a teammate: stored-context answer now, live answer later |
+| `POST /v1/reply` | answer a question (the first answer stands) |
+| `POST /v1/remember` | record a decision / finding / lesson |
+| `GET /v1/inbox?user=` | questions to and from a person |
+| `GET /v1/feed?repo=&since_id=&limit=` | events after a cursor |
+
+Questions expire after `--question-ttl` (default 24 h) and the asker sees `queued_expired`;
+a late answer is still delivered. Chains of questions asked while answering questions are
+capped by `--max-hops` (default 4). An identical open question is not asked twice.
+
+## Agent support
+
+Claude Code, Codex and Hermes are supported through adapters.
+
+| Agent | Status |
+|---|---|
+| Claude Code | verified live in a two-person session (`SubagentStop` was not part of the latest run) |
+| Hermes | verified live in a two-person session (default profile; gateway and other profiles not verified) |
+| Codex | **not verified live**: covered by tests on schema-shaped hook input and the hook trust hash only |
+
+Where an agent has no native
+hook for an event, the MCP tools cover it. The exact per-agent compatibility table (events,
+context injection, limitations) lives in [docs/agents.md](docs/agents.md).
+
+## Development
+
+```sh
+docker run -d --name teamx-pg -e POSTGRES_USER=teamx -e POSTGRES_PASSWORD=test -p 127.0.0.1:5432:5432 postgres:17-alpine
+export TEAMX_TEST_DATABASE_URL=postgres://teamx:test@127.0.0.1:5432/teamx
+test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...
+```
+
+Tests that need Postgres are skipped when `TEAMX_TEST_DATABASE_URL` is not set.
+
+`go run ./cmd/teamx-bench -db postgres://... -schema bench` measures the API under
+concurrent sessions against a real Postgres (`-h` lists the options). `-db` is required and
+never taken from the environment. **`-seed` runs `DROP SCHEMA ... CASCADE` on the `-schema`
+schema before filling it with synthetic data: point it only at a scratch database.**
+
+## License
+
+MIT

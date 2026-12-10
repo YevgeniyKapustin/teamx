@@ -1,0 +1,84 @@
+# Agent compatibility
+
+teamx speaks one neutral event API (`session_start`, `prompt`, `subagent_done`, `turn_end`,
+`session_end`, `decision`). Each agent gets a thin adapter that maps its native hooks onto
+these events, renders the server's answer back into the agent's native hook output, and wires
+itself into the agent's configuration with `teamx install --agent <name>`.
+
+Versions the adapters were built against: Claude Code 2.1, Codex CLI 0.170.0, Hermes Agent
+0.23.1 (the hook contract used here is unchanged in Hermes 1.0.0).
+
+Legend: **live** — verified with the real agent in a two-person session; **tests** — covered by
+tests on recorded or schema-shaped hook input; **n/a** — the agent has no such hook.
+
+## Events
+
+| Neutral event | Claude Code | Codex | Hermes |
+|---|---|---|---|
+| `session_start` (+ digest injected) | `SessionStart` → `additionalContext` — live | `SessionStart` → `additionalContext` — tests | first `pre_llm_call` of a session (`is_first_turn`) → `{"context": …}` — live. `on_session_start` cannot inject and is ignored |
+| `prompt` (+ new team context injected) | `UserPromptSubmit` → `additionalContext` — live | `UserPromptSubmit` → `additionalContext` (prompts inside a subagent thread, which carry `agent_id`, are skipped) — tests | `pre_llm_call` → `{"context": …}`, added to the user message of the turn — live |
+| `turn_end` | `Stop` (prints nothing) — live | `Stop` (prints nothing: a `decision:block` would continue the turn) — tests | `post_llm_call` (only after a successful, uninterrupted turn) — live |
+| `subagent_done` | `SubagentStop` with `agent_type` (internal helpers without it are dropped) — tests | `SubagentStop`; `agent_type` defaults to `subagent` — tests | `subagent_stop` in the parent session (`child_role`, `child_summary`, `child_status`) — live |
+| `session_end` | `SessionEnd` — live | `SessionEnd`, written to the local spool and delivered by a detached `teamx spool flush` (Codex kills SessionEnd hooks after 1 s by default, 3 s at most) — tests | `on_session_finalize` (CLI/TUI/gateway teardown) — live. Hermes' `on_session_end` fires after every *turn* and is ignored |
+| session closed without an end event (crash, `kill -9`) | server closes it after `--session-idle` | same | same; `on_session_finalize` does not fire on a crash |
+| `decision` | MCP `team_remember`, or a `Decision:` line in the final message — live | same — tests | same — live |
+| team tools (`team_now`, `team_ask`, `team_reply`, `team_remember`) | MCP server `team` (`mcp__team__*`) — live: ask and reply both ways | MCP server `team` in `config.toml` — tests | MCP server `team` in `config.yaml` (`mcp_team_*`) — live: ask and reply both ways |
+
+## Transcripts
+
+Excerpts keep user prompts and assistant text only (no tool calls, tool output, reasoning or
+injected instructions), are scrubbed of credentials and cut to the last 30 000 characters.
+
+| Claude Code | Codex | Hermes |
+|---|---|---|
+| session JSONL from `transcript_path` | rollout file `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<thread id>.jsonl` from `transcript_path`, looked up by thread id when Codex sends `null`; developer messages, AGENTS.md and `<environment_context>` blocks are skipped | `turn_end`: `conversation_history` from the hook input; `session_end`: `$HERMES_HOME/state.db` (SQLite, opened read-only) by session id. The project directory is taken from the session row as well, since the hook's `cwd` is the Hermes process directory |
+
+Delegated Hermes child agents run their own sessions; teamx reports them only through the
+parent's `subagent_stop`, not as separate sessions (child prompts carry `parent_session_id`, and
+the child's row in `state.db` names its parent).
+
+## What `install` changes
+
+| | Claude Code | Codex | Hermes |
+|---|---|---|---|
+| scope | `--scope user` (default) or `--scope project` | user only (`$CODEX_HOME`, default `~/.codex`) | user only (`$HERMES_HOME`, default `~/.hermes`; run once per profile) |
+| hooks | `settings.json` (`settings.local.json` for a project) | `hooks.json`: one teamx group per event, appended at the end of the event's array | `config.yaml` `hooks:` (one entry per event, after existing ones) |
+| trust / consent | none needed | `config.toml`: `[hooks.state."<hooks.json>:<event>:<group>:<handler>"] trusted_hash` for every teamx hook. Codex runs a user-level hook only when this hash matches; without it the hook is skipped silently | `shell-hooks-allowlist.json`: one approval per (event, command). Without it Hermes asks on a TTY and skips the hook elsewhere (gateway, cron) |
+| MCP | `~/.claude.json` (`.mcp.json` + `enabledMcpjsonServers` for a project) | `config.toml` `[mcp_servers.team]` | `config.yaml` `mcp_servers.team` |
+
+Every changed file is backed up next to itself (`*.teamx-backup-<time>`) and replaced
+atomically. Entries are recognised by their command, so `install` is idempotent and `uninstall`
+removes exactly what `install` added.
+
+Codex details:
+
+- `config.toml` changes live in one marked block (`# >>> teamx … >>>` … `# <<< teamx <<<`);
+  comments and other tables are kept. Trust entries for the same keys that Codex wrote itself
+  (after an approval in `/hooks`) are replaced, and the result is parsed before it is written.
+- The trust hash is SHA-256 over the compact JSON, keys sorted, of Codex's normalized hook
+  identity: `{"event_name": "<snake_case event>", "matcher": <only when set and the event takes
+  one>, "hooks": [{"type": "command", "command": …, "timeout": <seconds; default 600, for
+  SessionEnd default 1 and clamped to 1–3>, "async": false}]}` (`statusMessage` and
+  `additionalContextLimit` only when set). It matches the hashes Codex 0.170.0 writes itself.
+- The group index is part of the trust key, so teamx groups go to the end of each event array.
+  `uninstall` drops a trailing teamx group and leaves an empty placeholder `{"hooks": []}` where
+  later groups would otherwise shift and lose their trust.
+- After installing, `/hooks` in Codex should list the teamx hooks as trusted.
+
+Hermes details:
+
+- `config.yaml` is edited as a YAML node tree: other keys and comments are kept, indentation is
+  normalised to two spaces.
+- Approvals record the binary's modification time the way Hermes compares it; re-run
+  `teamx install --agent hermes` after replacing the binary (`hermes hooks list` warns
+  "script modified since approval" otherwise).
+- MCP servers get a filtered environment from Hermes (`PATH`, `HOME`, `XDG_*`, …), so the
+  server URL must come from the client configuration (`install --url`), not from `TEAMX_URL`.
+
+## Not verified live
+
+- Codex: no live run yet (only tests on schema-shaped input and the trust hash checked against
+  hashes written by Codex 0.170.0). Open points: the `/hooks` status of the installed hooks, the
+  `session_id` that hooks see inside a subagent thread, and when exactly `SessionEnd` fires.
+- Claude Code `SubagentStop` was not part of the latest two-person run.
+- Hermes gateway (messaging platforms) and profiles other than the default; Hermes 1.0.0.

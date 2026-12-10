@@ -1,0 +1,5 @@
+/teamx
+/dist/
+*.test
+*.out
+.env

@@ -1,0 +1,134 @@
+// Package server exposes the core service as a JSON HTTP API. No UI, no authentication:
+// run it on an internal network only.
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/enyonee/teamx/internal/api"
+	"github.com/enyonee/teamx/internal/core"
+)
+
+const (
+	maxBody = 2 << 20
+	// requestTimeout bounds every request's database work; the hook client gives up sooner.
+	requestTimeout = 15 * time.Second
+)
+
+// Handler returns the HTTP API:
+//
+//	GET  /health
+//	POST /v1/events    neutral agent event -> context to inject
+//	GET  /v1/now       ?repo=&task=  session cards
+//	GET  /v1/people    known teammates
+//	POST /v1/ask       ask a teammate
+//	POST /v1/reply     answer a question
+//	POST /v1/remember  record a decision / finding / lesson
+//	GET  /v1/inbox     ?user=  questions to and from a user
+//	GET  /v1/feed      ?repo=&since_id=&limit=  events after a cursor
+func Handler(svc *core.Service, ping func(context.Context) error, log *slog.Logger) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if err := ping(ctx); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, api.ErrorResponse{Error: "database unavailable"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("POST /v1/events", post(log, svc.HandleEvent))
+	mux.HandleFunc("POST /v1/ask", post(log, svc.Ask))
+	mux.HandleFunc("POST /v1/reply", post(log, svc.Reply))
+	mux.HandleFunc("POST /v1/remember", post(log, svc.Remember))
+	mux.HandleFunc("GET /v1/now", func(w http.ResponseWriter, r *http.Request) {
+		out, err := svc.Now(r.Context(), r.URL.Query().Get("repo"), r.URL.Query().Get("task"))
+		respond(w, log, out, err)
+	})
+	mux.HandleFunc("GET /v1/people", func(w http.ResponseWriter, r *http.Request) {
+		out, err := svc.People(r.Context())
+		if out == nil {
+			out = []api.Person{}
+		}
+		respond(w, log, map[string]any{"people": out}, err)
+	})
+	mux.HandleFunc("GET /v1/inbox", func(w http.ResponseWriter, r *http.Request) {
+		user := r.URL.Query().Get("user")
+		if user == "" {
+			writeJSON(w, http.StatusBadRequest, api.ErrorResponse{Error: "user required"})
+			return
+		}
+		out, err := svc.Inbox(r.Context(), user)
+		respond(w, log, out, err)
+	})
+	mux.HandleFunc("GET /v1/feed", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		since, _ := strconv.ParseInt(q.Get("since_id"), 10, 64)
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		if limit == 0 {
+			limit = 100
+		}
+		out, err := svc.Feed(r.Context(), q.Get("repo"), since, limit)
+		respond(w, log, map[string]any{"events": out}, err)
+	})
+	return withTimeout(mux)
+}
+
+// withTimeout cancels a request's context (and so its queries) after requestTimeout.
+func withTimeout(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
+		defer cancel()
+		h.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func post[Req, Resp any](log *slog.Logger, fn func(context.Context, Req) (Resp, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req Req
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+		if err := dec.Decode(&req); err != nil {
+			var tooBig *http.MaxBytesError
+			if errors.As(err, &tooBig) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, api.ErrorResponse{Error: "request body too large"})
+				return
+			}
+			if errors.Is(err, io.EOF) {
+				err = errors.New("empty body")
+			}
+			writeJSON(w, http.StatusBadRequest, api.ErrorResponse{Error: "invalid JSON: " + err.Error()})
+			return
+		}
+		out, err := fn(r.Context(), req)
+		respond(w, log, out, err)
+	}
+}
+
+func respond(w http.ResponseWriter, log *slog.Logger, out any, err error) {
+	if err != nil {
+		status := core.StatusOf(err)
+		msg := err.Error()
+		if status >= 500 {
+			log.Error("request failed", "err", err)
+			msg = "internal error"
+		}
+		writeJSON(w, status, api.ErrorResponse{Error: msg})
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}

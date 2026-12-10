@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: teamx
+          POSTGRES_USER: teamx
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U teamx"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TEAMX_TEST_DATABASE_URL: postgres://teamx:ci-only@localhost:5432/teamx
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image and smoke-test the compose stack
+        env:
+          POSTGRES_PASSWORD: ci-only
+        run: |
+          docker compose up -d --build --wait
+          curl -fsS http://127.0.0.1:8765/health
+          curl -fsS -X POST http://127.0.0.1:8765/v1/events -H 'Content-Type: application/json' \
+            -d '{"type":"session_start","session_id":"ci","actor":{"name":"ci"},"repo":"ci"}' | grep -q '"context"'
+      - if: always()
+        run: docker compose down -v
