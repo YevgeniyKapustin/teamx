@@ -39,7 +39,7 @@ func ParseSince(s string) (time.Duration, error) {
 	} else {
 		return 0, errf(http.StatusBadRequest, "since %q: use a number and a unit, e.g. 12h, 24h, 7d", s)
 	}
-	if d <= 0 || d > StandupMaxWindow {
+	if d < time.Minute || d > StandupMaxWindow {
 		return 0, errf(http.StatusBadRequest, "since %q: the window must be between 1 minute and 30 days", s)
 	}
 	return d, nil

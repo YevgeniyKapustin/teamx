@@ -67,12 +67,14 @@ type Config struct {
 	// OverlapWindow: files changed by another person's live session within this window
 	// overlap with the same files changed now.
 	OverlapWindow time.Duration
+	// HandoffRetention: Sweep deletes handoffs of sessions closed longer ago than this.
+	HandoffRetention time.Duration
 }
 
 // DefaultConfig returns the defaults.
 func DefaultConfig() Config {
 	return Config{DigestChars: 2500, QuestionTTL: 24 * time.Hour, MaxHops: 4, SessionIdle: 2 * time.Hour,
-		OverlapWindow: 8 * time.Hour}
+		OverlapWindow: 8 * time.Hour, HandoffRetention: 30 * 24 * time.Hour}
 }
 
 // Service implements the API on a Postgres pool.
@@ -99,6 +101,9 @@ func New(pool *pgxpool.Pool, cfg Config) *Service {
 	}
 	if cfg.OverlapWindow <= 0 {
 		cfg.OverlapWindow = d.OverlapWindow
+	}
+	if cfg.HandoffRetention <= 0 {
+		cfg.HandoffRetention = d.HandoffRetention
 	}
 	return &Service{pool: pool, cfg: cfg, now: time.Now}
 }
@@ -227,10 +232,11 @@ func (s *Service) ownSession(ctx context.Context, q db, ev *api.Event, create bo
 		INSERT INTO sessions(id,user_key,user_name,agent,host,repo,task,cwd,cursor_tx,event_cursor,seen_tx)
 		SELECT $1,$2,$3,$4,$5,$6,$7,$8,h.horizon,0,
 		  ARRAY(SELECT DISTINCT tx FROM events WHERE repo=$6 AND tx >= h.horizon) FROM h
-		ON CONFLICT (id) DO UPDATE SET heartbeat_at=now() WHERE sessions.user_key=excluded.user_key
+		ON CONFLICT (id) DO UPDATE SET heartbeat_at = CASE WHEN $9 AND sessions.status<>'active'
+		  THEN sessions.heartbeat_at ELSE now() END WHERE sessions.user_key=excluded.user_key
 		RETURNING `+sessionCols+`, xmax=0`,
 		sid, ev.Actor.Key(), ev.Actor.Display(), ev.Actor.Agent, ev.Actor.Host,
-		clip(ev.Repo, 200), clip(ev.Task, 200), redact.String(clip(ev.Cwd, 500))).Scan(
+		clip(ev.Repo, 200), clip(ev.Task, 200), redact.String(clip(ev.Cwd, 500)), ev.Type == api.Touch).Scan(
 		&x.ID, &x.UserKey, &x.UserName, &x.Agent, &x.Host, &x.Repo, &x.Task, &x.Cwd, &x.Goal,
 		&x.Plan, &x.Progress, &x.Status, &x.StartedAt, &x.HeartbeatAt, &x.EndedAt, &x.EventCursor, &x.CursorTx, &x.SeenTx, &x.Turns,
 		&inserted)
@@ -324,8 +330,7 @@ func (s *Service) HandleEvent(ctx context.Context, ev api.Event) (api.EventRespo
 	var resp api.EventResponse
 	err := s.tx(ctx, func(tx pgx.Tx) error {
 		if ev.EventID != "" {
-			body, _ := json.Marshal(ev)
-			hash := sha(string(body))
+			hash := eventHash(ev)
 			tag, err := tx.Exec(ctx, "INSERT INTO client_events(event_id,req_hash) VALUES ($1,$2) ON CONFLICT DO NOTHING",
 				ev.EventID, hash)
 			if err != nil {
@@ -364,6 +369,17 @@ func (s *Service) HandleEvent(ctx context.Context, ev api.Event) (api.EventRespo
 		return err
 	})
 	return resp, err
+}
+
+// eventHash is the content of an event for the event_id check. The source of a touch is how
+// it is delivered (the spool marks a touch that a live attempt may already have delivered),
+// so a redelivery from the spool replays the original instead of being refused as a conflict.
+func eventHash(ev api.Event) string {
+	if ev.Type == api.Touch {
+		ev.Source = ""
+	}
+	body, _ := json.Marshal(ev)
+	return sha(string(body))
 }
 
 func (s *Service) dispatch(ctx context.Context, tx pgx.Tx, ev *api.Event) (api.EventResponse, error) {
@@ -634,7 +650,9 @@ func (s *Service) digest(ctx context.Context, tx pgx.Tx, x *session) (string, st
 		return "", "", err
 	}
 	lines = append(lines, handoffLines(h)...)
-	ovs, err := s.overlaps(ctx, tx, x, x.Repo, nil, true)
+	// every repository the session touched: a spooled or observed touch of a sibling
+	// repository waits for this prompt too
+	ovs, err := s.overlaps(ctx, tx, x, "", nil, true)
 	if err != nil {
 		return "", "", err
 	}
@@ -963,7 +981,9 @@ func (s *Service) updates(ctx context.Context, tx pgx.Tx, x *session) (string, s
 			lines = append(lines, fmt.Sprintf("- %s [%s] %s", e.User, e.Kind, oneLine(e.Text, 200)))
 		}
 	}
-	ovs, err := s.overlaps(ctx, tx, x, x.Repo, nil, true)
+	// every repository the session touched: a spooled or observed touch of a sibling
+	// repository waits for this prompt too
+	ovs, err := s.overlaps(ctx, tx, x, "", nil, true)
 	if err != nil {
 		return "", "", err
 	}
@@ -1421,7 +1441,8 @@ func (s *Service) Feed(ctx context.Context, repo string, sinceID int64, limit in
 	return items, err
 }
 
-// Sweep expires overdue questions, closes idle sessions and forgets old client event ids.
+// Sweep expires overdue questions, closes idle sessions and forgets old client event ids,
+// touches and handoffs.
 func (s *Service) Sweep(ctx context.Context) error {
 	// idle sessions are closed and leave their handoffs in one transaction
 	if err := s.tx(ctx, func(tx pgx.Tx) error {
@@ -1440,6 +1461,10 @@ func (s *Service) Sweep(ctx context.Context) error {
 	}
 	if _, err := s.pool.Exec(ctx, `WITH t AS (DELETE FROM touches WHERE touched_at < now() - make_interval(secs => $1))
 		DELETE FROM overlap_seen WHERE ts < now() - make_interval(secs => $1)`, touchRetention.Seconds()); err != nil {
+		return err
+	}
+	if _, err := s.pool.Exec(ctx, "DELETE FROM handoffs WHERE ended_at < now() - make_interval(secs => $1)",
+		s.cfg.HandoffRetention.Seconds()); err != nil {
 		return err
 	}
 	if _, err := s.pool.Exec(ctx, `UPDATE inbox SET status='expired' WHERE status IN ('pending','delivered')

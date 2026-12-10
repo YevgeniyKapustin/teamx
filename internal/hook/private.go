@@ -11,14 +11,14 @@ import (
 	"github.com/enyonee/teamx/internal/adapter"
 	"github.com/enyonee/teamx/internal/api"
 	"github.com/enyonee/teamx/internal/client"
+	"github.com/enyonee/teamx/internal/core"
 )
 
 // runPrivate serves a private session: nothing about it reaches the server (no registration,
 // goal, result, decision or transcript, and nothing is queued in the spool). At session start
 // it only reads: the team's sessions in the repository and the person's open questions, which
 // the agent gets as the usual block, plus a notice that the session is private.
-func runPrivate(a adapter.Adapter, native string, evs []*api.Event, why string, stdout io.Writer, c *client.Client) error {
-	ev := evs[0]
+func runPrivate(a adapter.Adapter, native string, ev *api.Event, why string, stdout io.Writer, c *client.Client) error {
 	if ev.Type != api.SessionStart {
 		return nil
 	}
@@ -70,12 +70,7 @@ func privateBlock(c *client.Client, ev *api.Event) string {
 		b.WriteString("- no teammates active here in the last 24 h\n")
 	}
 	var inbox struct {
-		ToMe []struct {
-			ID       int64  `json:"id"`
-			From     string `json:"from"`
-			Question string `json:"question"`
-			Status   string `json:"status"`
-		} `json:"to_me"`
+		ToMe []core.InboxItem `json:"to_me"`
 	}
 	ictx, icancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer icancel()

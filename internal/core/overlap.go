@@ -88,8 +88,14 @@ func (s *Service) touch(ctx context.Context, tx pgx.Tx, ev *api.Event) (api.Even
 		x.ID, x.UserKey, ev.Repo, paths); err != nil {
 		return api.EventResponse{}, err
 	}
-	if ev.Source == "spool" {
-		// delivered late from the client's spool: the overlaps reach the session on its next prompt
+	if x.Status != "active" {
+		// a late touch of a closed session (e.g. from the spool after session_end): the files
+		// join its handoff, and the session stays closed (ownSession kept its heartbeat)
+		return api.EventResponse{}, s.refreshHandoffFiles(ctx, tx, x.ID)
+	}
+	if ev.Source != "" {
+		// delivered late from the spool, or by a hook that cannot show the answer: the
+		// overlaps reach the session on its next prompt (updates)
 		return api.EventResponse{}, nil
 	}
 	items, err := s.overlaps(ctx, tx, x, ev.Repo, paths, false)
@@ -106,22 +112,25 @@ type overlapItem struct {
 }
 
 // overlaps claims the overlaps of session x not shown to it before: files of x in repo
-// (only paths, when given) changed by another person's live session within OverlapWindow,
-// and with withTask other people's live sessions on the same task. Each (session, other
-// session, file) is claimed once, in the same statement that finds it.
+// (every repository when repo is ""; only paths, when given) changed by another person's live
+// session within OverlapWindow, and with withTask other people's live sessions in the
+// session's repository on the same task. A file of another repository than the session's is
+// named "repo:path". Each (session, other session, file) is claimed once, in the same
+// statement that finds it.
 func (s *Service) overlaps(ctx context.Context, tx pgx.Tx, x *session, repo string, paths []string, withTask bool) ([]overlapItem, error) {
 	rows, err := tx.Query(ctx, `WITH mine AS (
-		  SELECT path FROM touches WHERE session_id=$1 AND repo=$2
+		  SELECT repo, path FROM touches WHERE session_id=$1 AND ($2='' OR repo=$2)
 		    AND touched_at > now() - make_interval(secs => $3) AND ($4::text[] IS NULL OR path = ANY($4))),
 		files AS (
-		  SELECT DISTINCT o.id, o.user_name, o.user_key, o.task, t.path
-		  FROM mine m JOIN touches t ON t.repo=$2 AND t.path=m.path AND t.user_key<>$5
+		  SELECT DISTINCT o.id, o.user_name, o.user_key, o.task,
+		    CASE WHEN t.repo=$9 THEN t.path ELSE t.repo || ':' || t.path END AS path
+		  FROM mine m JOIN touches t ON t.repo=m.repo AND t.path=m.path AND t.user_key<>$5
 		    AND t.touched_at > now() - make_interval(secs => $3)
 		  JOIN sessions o ON o.id=t.session_id AND o.status='active'
 		    AND o.heartbeat_at > now() - make_interval(secs => $6)),
 		tasks AS (
 		  SELECT o.id, o.user_name, o.user_key, o.task, ''::text AS path FROM sessions o
-		  WHERE $7 AND o.repo=$2 AND o.task=$8 AND o.status='active' AND o.user_key<>$5
+		  WHERE $7 AND o.repo=$9 AND o.task=$8 AND o.status='active' AND o.user_key<>$5
 		    AND o.heartbeat_at > now() - make_interval(secs => $6)),
 		cand AS (SELECT * FROM files UNION ALL SELECT * FROM tasks),
 		claimed AS (INSERT INTO overlap_seen(session_id, other_session_id, path)
@@ -130,7 +139,7 @@ func (s *Service) overlaps(ctx context.Context, tx pgx.Tx, x *session, repo stri
 		JOIN claimed k ON k.other_session_id=c.id AND k.path=c.path
 		ORDER BY c.user_name, c.id, c.path`,
 		x.ID, repo, s.cfg.OverlapWindow.Seconds(), paths, x.UserKey, liveWindow.Seconds(),
-		withTask && !trivialTask(x.Task) && repo == x.Repo, x.Task)
+		withTask && !trivialTask(x.Task), x.Task, x.Repo)
 	if err != nil {
 		return nil, err
 	}
@@ -241,8 +250,7 @@ func (s *Service) saveHandoffs(ctx context.Context, q db, ids []string) error {
 		FROM sessions s
 		CROSS JOIN LATERAL (SELECT ARRAY(SELECT k.text FROM knowledge k WHERE k.session_id=s.id
 		  ORDER BY k.id DESC LIMIT $3) AS a) d
-		CROSS JOIN LATERAL (SELECT ARRAY(SELECT t.path FROM touches t WHERE t.session_id=s.id
-		  ORDER BY t.touched_at DESC, t.path LIMIT $4) AS a) f
+		CROSS JOIN LATERAL (SELECT `+handoffFilesSQL("$4")+` AS a) f
 		WHERE s.id = ANY($1) AND NOT (s.task = ANY($2))
 		  AND (s.goal<>'' OR s.progress<>'' OR s.plan<>'' OR cardinality(d.a)>0 OR cardinality(f.a)>0)
 		ON CONFLICT (session_id) DO UPDATE SET goal=excluded.goal, result=excluded.result, plan=excluded.plan,
@@ -250,6 +258,24 @@ func (s *Service) saveHandoffs(ctx context.Context, q db, ids []string) error {
 		  claimed_by=NULL, claimed_at=NULL`,
 		ids, trivialTasks, handoffDecisions, handoffFiles)
 	return err
+}
+
+// handoffFilesSQL is the files a session s changed, newest first, at most the parameter
+// limit; a file of another repository than the session's is named "repo:path".
+func handoffFilesSQL(limit string) string {
+	return `ARRAY(SELECT CASE WHEN t.repo=s.repo THEN t.path ELSE t.repo || ':' || t.path END
+		  FROM touches t WHERE t.session_id=s.id ORDER BY t.touched_at DESC, t.repo, t.path LIMIT ` + limit + `)`
+}
+
+// refreshHandoffFiles updates the files of the handoff of the closed session id after a late
+// touch, or saves its handoff when it left none before.
+func (s *Service) refreshHandoffFiles(ctx context.Context, tx pgx.Tx, id string) error {
+	tag, err := tx.Exec(ctx, `UPDATE handoffs h SET files = (SELECT `+handoffFilesSQL("$2")+` FROM sessions s WHERE s.id=h.session_id)
+		WHERE h.session_id=$1`, id, handoffFiles)
+	if err != nil || tag.RowsAffected() > 0 {
+		return err
+	}
+	return s.saveHandoffs(ctx, tx, []string{id})
 }
 
 const handoffCols = `session_id,user_key,user_name,agent,repo,task,goal,result,plan,decisions,files,ended_at`

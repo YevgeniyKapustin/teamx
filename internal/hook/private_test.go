@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/enyonee/teamx/internal/api"
 	"github.com/enyonee/teamx/internal/client"
 	"github.com/enyonee/teamx/internal/core"
 	"github.com/enyonee/teamx/internal/server"
@@ -96,3 +97,26 @@ func TestPrivateSessionReadsButPublishesNothing(t *testing.T) {
 }
 
 var ctx2 = context.Background()
+
+// The private block names who asked: the inbox item's from_user.
+func TestPrivateBlockNamesAsker(t *testing.T) {
+	pool := testpg.Pool(t)
+	svc := core.New(pool, core.Config{})
+	srv := httptest.NewServer(server.Handler(svc, pool.Ping, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	defer srv.Close()
+	c := &client.Client{URL: srv.URL, HTTP: srv.Client()}
+	t.Setenv("TEAMX_REPO", "github.com/acme/app")
+	t.Setenv("TEAMX_TASK", "main")
+	t.Setenv("TEAMX", "")
+	as(t, "Bob", "bob@example.com")
+	run(t, c, "SessionStart", map[string]any{"session_id": "b0", "cwd": t.TempDir()}) // Bob is known to the team
+	t.Setenv("TEAMX_PRIVATE", "1")
+	if _, err := svc.Ask(ctx2, api.AskRequest{Actor: api.Actor{Name: "Alice", Email: "alice@example.com"},
+		ToUser: "bob@example.com", Question: "Where does the invoice schema live?"}); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := run(t, c, "SessionStart", map[string]any{"session_id": "b1", "cwd": t.TempDir()})
+	if ctx := additional(t, out); !strings.Contains(ctx, "to you from alice@example.com: Where does the invoice schema live?") {
+		t.Fatalf("private block:\n%s", ctx)
+	}
+}

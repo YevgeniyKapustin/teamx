@@ -17,6 +17,12 @@ const (
 	Touch        = "touch"         // the agent changed files (Paths); response warns about overlaps
 )
 
+// Touch sources (Event.Source).
+const (
+	TouchSpooled  = "spool"    // delivered late from the client's spool
+	TouchObserved = "observer" // sent by a hook that cannot show the answer (Hermes post_tool_call)
+)
+
 // EventTypes lists every neutral event type.
 var EventTypes = []string{SessionStart, Prompt, SubagentDone, TurnEnd, SessionEnd, Decision, Touch}
 
@@ -66,8 +72,10 @@ type Event struct {
 	Repo      string `json:"repo,omitempty"`
 	Task      string `json:"task,omitempty"`
 	Cwd       string `json:"cwd,omitempty"`
-	// Source: session_start origin (startup, resume, compact, clear); for touch, "spool" when
-	// the client delivers it late (the files are recorded, overlaps wait for the next prompt).
+	// Source: session_start origin (startup, resume, compact, clear). For touch it says how
+	// the event is delivered (TouchSpooled, TouchObserved): with any source the server records
+	// the files without answering with overlaps, and the session hears of them on its next
+	// prompt. A delivery detail, not content: it is left out of the event_id check.
 	Source string `json:"source,omitempty"`
 	// Text: prompt text (prompt), final assistant message (turn_end, subagent_done),
 	// decision text (decision).

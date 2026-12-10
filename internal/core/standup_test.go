@@ -16,7 +16,7 @@ func TestParseSince(t *testing.T) {
 			t.Errorf("ParseSince(%q) = %v, %v; want %v", in, got, err, want)
 		}
 	}
-	for _, bad := range []string{"soon", "0h", "-5h", "31d", "d"} {
+	for _, bad := range []string{"30s", "soon", "0h", "-5h", "31d", "d"} {
 		if _, err := core.ParseSince(bad); err == nil || core.StatusOf(err) != 400 {
 			t.Errorf("ParseSince(%q) = %v, want a 400", bad, err)
 		}

@@ -12,7 +12,8 @@
 //	                     the server then closes the session after --session-idle.
 //	post_tool_call       touch, after write_file and patch (matcher): the files they changed,
 //	                     reported for the parent session when a delegated child edits. An
-//	                     observer hook: it cannot inject, so overlaps reach the next pre_llm_call.
+//	                     observer hook: it cannot inject, so the runner sends the touch as
+//	                     observed (api.TouchObserved) and the overlaps reach the next pre_llm_call.
 //
 // on_session_end fires at the end of every TURN in Hermes (not of the session) and
 // on_session_start cannot inject; both are accepted and ignored.
