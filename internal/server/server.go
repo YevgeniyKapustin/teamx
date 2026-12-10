@@ -34,6 +34,7 @@ const (
 //	POST /v1/ask       ask a teammate
 //	POST /v1/reply     answer a question
 //	POST /v1/remember  record a decision / finding / lesson
+//	GET  /v1/search    ?q=&repo=&limit=  full-text search over decisions and session summaries
 //	GET  /v1/inbox     ?user=  questions to and from a user
 //	GET  /v1/feed      ?repo=&since_id=&limit=  events after a cursor
 func Handler(svc *core.Service, ping func(context.Context) error, log *slog.Logger) http.Handler {
@@ -61,6 +62,12 @@ func Handler(svc *core.Service, ping func(context.Context) error, log *slog.Logg
 			out = []api.Person{}
 		}
 		respond(w, log, map[string]any{"people": out}, err)
+	})
+	mux.HandleFunc("GET /v1/search", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		out, err := svc.Search(r.Context(), q.Get("q"), q.Get("repo"), limit)
+		respond(w, log, out, err)
 	})
 	mux.HandleFunc("GET /v1/inbox", func(w http.ResponseWriter, r *http.Request) {
 		user := r.URL.Query().Get("user")

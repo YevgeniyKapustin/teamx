@@ -47,6 +47,7 @@ Usage:
   teamx mcp [--agent <agent>]
   teamx install --agent <agent> [--scope user|project] [--project-dir DIR] [--url URL] [--dry-run]
   teamx uninstall --agent <agent> [--scope user|project] [--project-dir DIR] [--dry-run]
+  teamx search [--repo R] [--limit N] <words>   (search the team's decisions and session summaries)
   teamx healthcheck [--url URL]                 (exit 0 when GET /health answers 200; for containers)
   teamx spool flush                             (deliver events queued by short-lived hooks)
   teamx version
@@ -57,6 +58,7 @@ Environment:
   TEAMX_ADDR          listen address for serve (default 127.0.0.1:8765)
   TEAMX_SPOOL         local outbox of deferred hook events (default ~/.local/state/teamx/spool)
   TEAMX=off           disable hooks
+  TEAMX_PRIVATE=1     private session: reads the team's context, shares nothing (see README)
 `
 
 func main() {
@@ -75,6 +77,8 @@ func main() {
 		err = mcpCmd(args)
 	case "spool":
 		err = spoolCmd(args, os.Stdout)
+	case "search":
+		err = searchCmd(args, os.Stdout)
 	case "healthcheck":
 		os.Exit(healthcheckCmd(args, os.Stdout, os.Stderr))
 	case "install", "uninstall":

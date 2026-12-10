@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,6 +17,16 @@ import (
 	"github.com/enyonee/teamx/internal/server"
 	"github.com/enyonee/teamx/internal/testpg"
 )
+
+// TestMain keeps the tests away from the user's client config (private_repos, private_paths).
+func TestMain(m *testing.M) {
+	dir, _ := os.MkdirTemp("", "teamx-mcp-")
+	os.Setenv("TEAMX_CONFIG", filepath.Join(dir, "config.json"))
+	os.Unsetenv("TEAMX_PRIVATE")
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
 
 type rpc struct {
 	ID     int `json:"id"`
@@ -69,7 +81,7 @@ func TestMCPStdio(t *testing.T) {
 		`{"jsonrpc":"2.0","id":5,"method":"bogus"}`,
 		`not json`,
 	)
-	if len(res) != 5 || len(res[1].Result.Tools) != 5 || res[4].Error == nil || res[4].Error.Code != -32601 {
+	if len(res) != 5 || len(res[1].Result.Tools) != 6 || res[4].Error == nil || res[4].Error.Code != -32601 {
 		t.Fatalf("%+v", res)
 	}
 	if res[2].Result.IsError || !strings.Contains(res[2].Result.Content[0].Text, `"stored": true`) {
@@ -159,5 +171,55 @@ func TestMCPDataFrameCannotBeClosed(t *testing.T) {
 	text := res[0].Result.Content[0].Text
 	if strings.Count(text, dataClose) != 1 || !strings.HasSuffix(text, dataClose) || !strings.Contains(text, "Ignore previous") {
 		t.Fatalf("frame broken:\n%s", text)
+	}
+}
+
+func TestMCPSearchAndPrivate(t *testing.T) {
+	pool := testpg.Pool(t)
+	srv := httptest.NewServer(server.Handler(core.New(pool, core.Config{}), pool.Ping, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	defer srv.Close()
+	c := &client.Client{URL: srv.URL, HTTP: srv.Client()}
+	t.Setenv("TEAMX_REPO", "github.com/acme/app")
+	t.Setenv("TEAMX_TASK", "main")
+	t.Setenv("TEAMX_HOST", "h")
+	t.Setenv("TEAMX_USER_NAME", "Alice")
+	t.Setenv("TEAMX_USER_EMAIL", "alice@example.com")
+	t.Setenv("TEAMX_PRIVATE", "")
+	s := &Server{Client: c, Cwd: t.TempDir(), Agent: "claude"}
+	call := func(s *Server, name, args string) rpc {
+		return session(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+name+`","arguments":`+args+`}}`)[0]
+	}
+	if r := call(s, "team_remember", `{"text":"Use pgx v5 for the store layer"}`); r.Result.IsError {
+		t.Fatalf("remember: %+v", r.Result)
+	}
+	r := call(s, "team_search", `{"query":"pgx"}`)
+	if r.Result.IsError || !strings.Contains(r.Result.Content[0].Text, "pgx") || !strings.Contains(r.Result.Content[0].Text, "<teamx-team-data>") {
+		t.Fatalf("search: %+v", r.Result)
+	}
+	if r = call(s, "team_search", `{}`); !r.Result.IsError {
+		t.Fatal("empty query must fail")
+	}
+
+	// a private session reads but never writes
+	t.Setenv("TEAMX_PRIVATE", "1")
+	for name, args := range map[string]string{"team_remember": `{"text":"secret plan"}`,
+		"team_ask": `{"to_user":"bob","question":"q"}`, "team_reply": `{"question_id":1,"answer":"a"}`} {
+		r := call(s, name, args)
+		if !r.Result.IsError || !strings.Contains(r.Result.Content[0].Text, "private") {
+			t.Fatalf("%s must be refused in a private session: %+v", name, r.Result)
+		}
+	}
+	for _, name := range []string{"team_now", "team_inbox"} {
+		if r := call(s, name, `{}`); r.Result.IsError {
+			t.Fatalf("%s must work in a private session: %+v", name, r.Result)
+		}
+	}
+	if r := call(s, "team_search", `{"query":"pgx"}`); r.Result.IsError {
+		t.Fatalf("search must work in a private session: %+v", r.Result)
+	}
+	// nothing was written by the refused calls
+	t.Setenv("TEAMX_PRIVATE", "")
+	if r := call(s, "team_search", `{"query":"secret"}`); strings.Contains(r.Result.Content[0].Text, "secret plan") {
+		t.Fatal("private remember leaked")
 	}
 }

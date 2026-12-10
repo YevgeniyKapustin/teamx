@@ -23,6 +23,11 @@ const DefaultURL = "http://127.0.0.1:8765"
 // Config is the client configuration file (~/.config/teamx/config.json).
 type Config struct {
 	URL string `json:"url"`
+	// PrivateRepos: normalised repositories (glob, `*` matches any text) whose sessions are
+	// private: they read the team's context but publish nothing. PrivatePaths: directories
+	// (`~` allowed; everything below counts, `=dir` only the directory itself) with the same effect.
+	PrivateRepos []string `json:"private_repos,omitempty"`
+	PrivatePaths []string `json:"private_paths,omitempty"`
 }
 
 // ConfigPath is TEAMX_CONFIG, else $XDG_CONFIG_HOME/teamx/config.json, else ~/.config/teamx/config.json.
@@ -61,6 +66,18 @@ func SaveConfig(c Config) (string, error) {
 		return "", err
 	}
 	c.URL = strings.TrimRight(c.URL, "/")
+	// keep the private lists of an existing config: install saves only the URL
+	if old, err := os.ReadFile(p); err == nil {
+		var prev Config
+		if json.Unmarshal(old, &prev) == nil {
+			if c.PrivateRepos == nil {
+				c.PrivateRepos = prev.PrivateRepos
+			}
+			if c.PrivatePaths == nil {
+				c.PrivatePaths = prev.PrivatePaths
+			}
+		}
+	}
 	b, _ := json.MarshalIndent(c, "", "  ")
 	return p, os.WriteFile(p, append(b, '\n'), 0o600)
 }
