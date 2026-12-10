@@ -3,6 +3,7 @@ package jsonfile
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -38,7 +39,7 @@ func TestSaveKeepsSymlink(t *testing.T) {
 	if !strings.Contains(string(b), `"b": 2`) {
 		t.Fatalf("real file not updated: %s", b)
 	}
-	if st, _ := os.Stat(real); st.Mode().Perm() != 0o640 {
+	if st, _ := os.Stat(real); runtime.GOOS != "windows" && st.Mode().Perm() != 0o640 { // Windows keeps no Unix modes
 		t.Fatalf("mode: %v", st.Mode().Perm())
 	}
 }
