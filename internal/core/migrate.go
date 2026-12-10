@@ -228,6 +228,17 @@ CREATE INDEX handoffs_repo_task ON handoffs(repo, task, ended_at DESC);
 -- a handoff lists the decisions its session recorded
 CREATE INDEX knowledge_session ON knowledge(session_id, id) WHERE session_id <> '';
 `},
+	{4, "search over team knowledge: tsvector columns and GIN indexes on decisions and session cards", `
+-- team_search: decisions/findings (knowledge.text) and session summaries (goal, plan, latest
+-- result) across all repositories. 'simple' configuration: texts are Russian and English, so
+-- no stemming; partial words are matched by prefix queries (word:*) instead of pg_trgm, which
+-- needs a CREATE EXTENSION privilege and a shared schema.
+ALTER TABLE knowledge ADD COLUMN tsv tsvector GENERATED ALWAYS AS (to_tsvector('simple', text)) STORED;
+CREATE INDEX knowledge_tsv ON knowledge USING gin(tsv);
+ALTER TABLE sessions ADD COLUMN tsv tsvector GENERATED ALWAYS AS
+  (to_tsvector('simple', goal || ' ' || plan || ' ' || progress)) STORED;
+CREATE INDEX sessions_tsv ON sessions USING gin(tsv);
+`},
 }
 
 const migrateLockKey = 0x7465616d78310001 // "teamx1"

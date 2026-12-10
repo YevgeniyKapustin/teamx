@@ -33,6 +33,8 @@ var flushers int
 func TestMain(m *testing.M) {
 	dir, _ := os.MkdirTemp("", "teamx-spool-")
 	os.Setenv("TEAMX_SPOOL", dir)
+	os.Setenv("TEAMX_CONFIG", filepath.Join(dir, "config.json")) // never the user's own config
+	os.Unsetenv("TEAMX_PRIVATE")
 	spool.StartFlusher = func() error { flushers++; return nil }
 	code := m.Run()
 	_ = os.RemoveAll(dir)

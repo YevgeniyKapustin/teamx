@@ -129,7 +129,8 @@ after failing to reach the server they skip it for a minute, so only one hook wa
 | `TEAMX_URL` | server URL for hooks and MCP (default: config file written by `install`, else `http://127.0.0.1:8765`) |
 | `TEAMX=off` | disable the hooks |
 | `TEAMX_USER_NAME`, `TEAMX_USER_EMAIL`, `TEAMX_HOST`, `TEAMX_REPO`, `TEAMX_TASK` | identity overrides |
-| `TEAMX_CONFIG` | path of the client config file |
+| `TEAMX_CONFIG` | path of the client config file (`url`, `private_repos`, `private_paths`) |
+| `TEAMX_PRIVATE=1` | private session: reads the team's context, publishes nothing (see Private mode) |
 | `TEAMX_SPOOL` | local outbox of deferred hook events (default `~/.local/state/teamx/spool`) |
 | `TEAMX_LOG` | append one JSON line per hook run (agent, event, duration, ok) to this file |
 
@@ -137,7 +138,8 @@ Docker compose reads `POSTGRES_PASSWORD`, `TEAMX_BIND` and `TEAMX_PORT` from `.e
 
 ## MCP tools
 
-`team_now` (what teammates are doing), `team_ask` (ask a teammate), `team_reply` (answer a
+`team_now` (what teammates are doing), `team_search` (search decisions, findings and session
+summaries in all repositories), `team_ask` (ask a teammate), `team_reply` (answer a
 question addressed to you), `team_inbox` (questions to and from you in full), `team_remember`
 (record a decision, finding or lesson), `team_handoff` (what closed sessions left for the next
 one on a task).
@@ -149,6 +151,40 @@ client before it is sent and again on the server; this is best effort, not a gua
 `TEAMX=off` turns the hooks off for a shell or session. Hooks fail open: an unreachable
 server never blocks the agent. Everything else the agent reports (prompts, plans, results)
 is visible to the whole team.
+
+### Private mode
+
+A private session gets the team block at start and can read (`team_now`, `team_search`,
+`team_inbox`, `teamx search`), but sends nothing about itself: no registration, goal, result,
+decision or transcript, and nothing in the local spool; `team_ask`, `team_reply` and
+`team_remember` answer with an explicit error. It is decided on the client; the server is
+unchanged. Turn it on for a shell or session with `TEAMX_PRIVATE=1`, or in the client config
+(`~/.config/teamx/config.json`, or `TEAMX_CONFIG`):
+
+```json
+{
+  "url": "http://teamx.internal:8765",
+  "private_repos": ["github.com/me/diary", "gitlab.com/secret/*"],
+  "private_paths": ["~/notes", "=~"]
+}
+```
+
+`private_repos` takes normalised repository names (lower case, `*` matches any text, slashes
+included). `private_paths` takes directories: the directory and everything below it, `~`
+allowed; a leading `=` means that directory only, so `"=~"` makes sessions started in the home
+directory itself private (for example when it is not a git repository) without touching the
+projects under it. By default nothing is private, a home directory included.
+
+### Search
+
+`teamx search [--repo R] [--limit N] words…`, the MCP tool `team_search(query, repo?)` and
+`GET /v1/search` look through what the team recorded: decisions, findings and lessons
+(`team_remember`, `Decision:` lines) and every session's goal, plan and latest result, in all
+repositories. Postgres full-text search (`simple` configuration, so Russian and English
+alike, no stemming): words match as prefixes (the first six letters of a longer word), all
+words must match, otherwise any; results are ranked by `ts_rank` weighted by recency and show
+what, who, when, repository and task with the matching excerpt in «guillemets». At most 25
+results (default 8), a few hundred characters each.
 
 ## API
 
@@ -162,6 +198,7 @@ original response is replayed; the same id with other content is `409`).
 | `POST /v1/events` | event → `{"context": "..."}` to inject |
 | `GET /v1/now?repo=&task=` | session cards |
 | `GET /v1/people` | known teammates |
+| `GET /v1/search?q=&repo=&limit=` | full-text search over decisions/findings/lessons and session summaries, all repositories unless `repo` is given |
 | `POST /v1/ask` | ask a teammate: stored-context answer now, live answer later |
 | `POST /v1/reply` | answer a question (the first answer stands) |
 | `POST /v1/remember` | record a decision / finding / lesson |

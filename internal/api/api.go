@@ -179,6 +179,25 @@ type NowResponse struct {
 	Sessions []SessionCard `json:"sessions"`
 }
 
+// SearchHit is one result of a search over the team's knowledge.
+type SearchHit struct {
+	// Kind: decision, finding, lesson (team knowledge) or session (a session card).
+	Kind    string `json:"kind"`
+	ID      string `json:"id"`
+	Snippet string `json:"snippet"` // the matching excerpt, matches in «guillemets»
+	User    string `json:"user"`
+	Repo    string `json:"repo"`
+	Task    string `json:"task,omitempty"`
+	When    string `json:"when"`
+	TS      string `json:"ts"`
+}
+
+// SearchResponse is returned by GET /v1/search.
+type SearchResponse struct {
+	Query string      `json:"query"`
+	Hits  []SearchHit `json:"hits"`
+}
+
 // Person is a known teammate.
 type Person struct {
 	Key      string `json:"key"`

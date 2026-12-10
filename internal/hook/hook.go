@@ -23,6 +23,7 @@ import (
 	"github.com/enyonee/teamx/internal/api"
 	"github.com/enyonee/teamx/internal/client"
 	"github.com/enyonee/teamx/internal/ident"
+	"github.com/enyonee/teamx/internal/privacy"
 	"github.com/enyonee/teamx/internal/redact"
 	"github.com/enyonee/teamx/internal/spool"
 )
@@ -108,6 +109,9 @@ func run(agent, native string, stdin io.Reader, stdout io.Writer, c *client.Clie
 	}
 	for _, ev := range evs {
 		prepare(ev, a.Name())
+	}
+	if why := privacy.Why(evs[0].Cwd, evs[0].Repo); why != "" {
+		return runPrivate(a, native, evs, why, stdout, c)
 	}
 	if d, ok := a.(adapter.Deferrer); ok && d.Deferred(native) {
 		for _, ev := range evs {
