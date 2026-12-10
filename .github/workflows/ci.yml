@@ -50,4 +50,6 @@ jobs:
           curl -fsS -X POST http://127.0.0.1:8765/v1/events -H 'Content-Type: application/json' \
             -d '{"type":"session_start","session_id":"ci","actor":{"name":"ci"},"repo":"ci"}' | grep -q '"context"'
       - if: always()
+        env:
+          POSTGRES_PASSWORD: ci-only
         run: docker compose down -v
