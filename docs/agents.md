@@ -64,6 +64,10 @@ An overlap is another person's live session (status active, heartbeat within 15 
 same repository that changed the same file within `OverlapWindow` (8 h), or that works on the
 same task (default branches `main`, `master`, `develop`, `dev`, `trunk` are not tasks). Each
 (session, other session, file) is shown once, both in the block (`Overlaps`) and as a notice.
+A live touch whose answer was lost (the hook timed out and spooled it) releases what that answer
+showed when the spool redelivers it, so the session sees those overlaps on its next prompt.
+A touch of a closed session, including one closed by `--session-idle` after a pause, is
+recorded and joins its handoff but makes no overlaps until the next prompt reopens the session.
 
 A handoff is kept per closed session on a task (session end or idle close) and given to the
 first new session on that task (`Handoff` at the top of the digest, before the teammates'

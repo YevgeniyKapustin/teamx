@@ -98,7 +98,7 @@ func (s *Service) touch(ctx context.Context, tx pgx.Tx, ev *api.Event) (api.Even
 		// overlaps reach the session on its next prompt (updates)
 		return api.EventResponse{}, nil
 	}
-	items, err := s.overlaps(ctx, tx, x, ev.Repo, paths, false)
+	items, err := s.overlaps(ctx, tx, x, ev.Repo, paths, false, ev.EventID)
 	if err != nil || len(items) == 0 {
 		return api.EventResponse{}, err
 	}
@@ -116,8 +116,9 @@ type overlapItem struct {
 // session within OverlapWindow, and with withTask other people's live sessions in the
 // session's repository on the same task. A file of another repository than the session's is
 // named "repo:path". Each (session, other session, file) is claimed once, in the same
-// statement that finds it.
-func (s *Service) overlaps(ctx context.Context, tx pgx.Tx, x *session, repo string, paths []string, withTask bool) ([]overlapItem, error) {
+// statement that finds it, under eventID (the touch whose answer shows it, "" for a prompt):
+// a spooled redelivery of that touch releases its claims, its answer having been lost.
+func (s *Service) overlaps(ctx context.Context, tx pgx.Tx, x *session, repo string, paths []string, withTask bool, eventID string) ([]overlapItem, error) {
 	rows, err := tx.Query(ctx, `WITH mine AS (
 		  SELECT repo, path FROM touches WHERE session_id=$1 AND ($2='' OR repo=$2)
 		    AND touched_at > now() - make_interval(secs => $3) AND ($4::text[] IS NULL OR path = ANY($4))),
@@ -133,13 +134,13 @@ func (s *Service) overlaps(ctx context.Context, tx pgx.Tx, x *session, repo stri
 		  WHERE $7 AND o.repo=$9 AND o.task=$8 AND o.status='active' AND o.user_key<>$5
 		    AND o.heartbeat_at > now() - make_interval(secs => $6)),
 		cand AS (SELECT * FROM files UNION ALL SELECT * FROM tasks),
-		claimed AS (INSERT INTO overlap_seen(session_id, other_session_id, path)
-		  SELECT $1, id, path FROM cand ON CONFLICT DO NOTHING RETURNING other_session_id, path)
+		claimed AS (INSERT INTO overlap_seen(session_id, other_session_id, path, event_id)
+		  SELECT $1, id, path, $10 FROM cand ON CONFLICT DO NOTHING RETURNING other_session_id, path)
 		SELECT c.id, c.user_name, c.user_key, c.task, c.path FROM cand c
 		JOIN claimed k ON k.other_session_id=c.id AND k.path=c.path
 		ORDER BY c.user_name, c.id, c.path`,
 		x.ID, repo, s.cfg.OverlapWindow.Seconds(), paths, x.UserKey, liveWindow.Seconds(),
-		withTask && !trivialTask(x.Task), x.Task, x.Repo)
+		withTask && !trivialTask(x.Task), x.Task, x.Repo, eventID)
 	if err != nil {
 		return nil, err
 	}

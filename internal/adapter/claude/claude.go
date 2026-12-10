@@ -101,6 +101,11 @@ func (Adapter) Parse(native string, input []byte) (*api.Event, error) {
 	return ev, nil
 }
 
+// Observer: only the hooks Render answers can show the server's answer.
+func (Adapter) Observer(native string) bool {
+	return native != "SessionStart" && native != "UserPromptSubmit" && native != "PostToolUse"
+}
+
 // Render implements adapter.Adapter.
 func (Adapter) Render(native string, resp api.EventResponse) []byte {
 	if (resp.Context == "" && resp.Notice == "") || (native != "SessionStart" && native != "UserPromptSubmit" && native != "PostToolUse") {

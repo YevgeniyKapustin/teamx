@@ -33,6 +33,37 @@ func TestSpooledRedeliverySameEventID(t *testing.T) {
 	}
 }
 
+// A live touch claimed an overlap but its answer was lost (the hook timed out and spooled the
+// touch): the redelivery from the spool releases the claim, so the next prompt shows it, once.
+func TestLostTouchAnswerOverlapOnNextPrompt(t *testing.T) {
+	s := newSvc(t, core.Config{})
+	ev(t, s, api.SessionStart, "a1", alice, nil)
+	ev(t, s, api.SessionStart, "b1", bob, nil)
+	touch(t, s, "a1", alice, "main", "x.go")
+	e := api.Event{EventID: "lost-1", Type: api.Touch, SessionID: "b1", Actor: bob, Repo: repo, Task: "main",
+		Paths: []string{"x.go"}}
+	r, err := s.HandleEvent(ctx, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has(t, "live touch", r.Context, "Alice", "x.go") // the answer that never reached the session
+	e.Source = api.TouchSpooled
+	if r, err = s.HandleEvent(ctx, e); err != nil || !r.Duplicate || r.Context != "" || r.Notice != "" {
+		t.Fatalf("redelivery from the spool: %+v %v", r, err)
+	}
+	r = ev(t, s, api.Prompt, "b1", bob, func(e *api.Event) { e.Text = "go on" })
+	has(t, "next prompt", r.Context, "Overlaps with teammates' live sessions", "Alice", "x.go")
+	has(t, "notice", r.Notice, "teamx: overlap: Alice")
+	if r = ev(t, s, api.Prompt, "b1", bob, func(e *api.Event) { e.Text = "more" }); strings.Contains(r.Notice+r.Context, "overlap") {
+		t.Fatalf("overlap repeated: %+v", r)
+	}
+	// a retry of the live touch (same id, no source) still replays its answer
+	e.Source = ""
+	if r, err = s.HandleEvent(ctx, e); err != nil || !r.Duplicate || !strings.Contains(r.Context, "Alice") {
+		t.Fatalf("live retry: %+v %v", r, err)
+	}
+}
+
 // A hook that cannot show the answer (Hermes post_tool_call) sends the touch as observed: the
 // overlap is not claimed in the lost answer but reaches the session on its next prompt.
 func TestObservedTouchOverlapOnNextPrompt(t *testing.T) {

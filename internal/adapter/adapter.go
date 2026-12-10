@@ -25,6 +25,10 @@ type Adapter interface {
 	Parse(native string, input []byte) (*api.Event, error)
 	// Render turns the server's answer into the bytes the agent expects on stdout (nil for none).
 	Render(native string, resp api.EventResponse) []byte
+	// Observer reports that the hook for native cannot show the server's answer to the agent
+	// (Render returns nil for it whatever the answer): a touch from such a hook is recorded
+	// without claiming overlaps, which reach the session on its next prompt.
+	Observer(native string) bool
 	// Install wires hooks and the MCP server into the agent's configuration; it is idempotent
 	// and returns human-readable lines describing what changed.
 	Install(opts InstallOptions) ([]string, error)

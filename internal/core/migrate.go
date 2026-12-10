@@ -245,6 +245,12 @@ CREATE INDEX knowledge_ts ON knowledge(ts);
 CREATE INDEX inbox_ts ON inbox(ts);
 CREATE INDEX inbox_answered_at ON inbox(answered_at) WHERE answered_at IS NOT NULL;
 `},
+	{6, "overlap_seen.event_id: the touch whose answer claimed an overlap", `
+-- a live touch whose answer was lost is redelivered from the spool under the same event id:
+-- the overlaps that answer claimed are released so the session sees them on its next prompt
+ALTER TABLE overlap_seen ADD COLUMN event_id text NOT NULL DEFAULT '';
+CREATE INDEX overlap_seen_event ON overlap_seen(session_id, event_id) WHERE event_id <> '';
+`},
 }
 
 const migrateLockKey = 0x7465616d78310001 // "teamx1"

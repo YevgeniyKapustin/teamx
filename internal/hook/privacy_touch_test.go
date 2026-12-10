@@ -152,3 +152,34 @@ func TestHermesHearsOverlapOnNextPrompt(t *testing.T) {
 		t.Fatalf("next prompt lacks the overlap:\n%s", ctx)
 	}
 }
+
+// A public session editing a file under a private subdirectory of its own repository
+// (private_paths names the subdirectory) does not report that file: privacy is checked for
+// each file's directory, not only for the repository root.
+func TestTouchInPrivateSubdirDropped(t *testing.T) {
+	c, got := recorder(t)
+	touchEnv(t)
+	pub := gitRepo(t)
+	if err := os.MkdirAll(filepath.Join(pub, "secret", "deep"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	privatePaths(t, filepath.Join(pub, "secret"))
+	run(t, c, "PostToolUse", map[string]any{"session_id": "s1", "cwd": pub, "tool_name": "Edit",
+		"tool_input": map[string]any{"file_path": filepath.Join(pub, "secret", "b.go")}})
+	run(t, c, "PostToolUse", map[string]any{"session_id": "s1", "cwd": pub, "tool_name": "Write",
+		"tool_input": map[string]any{"file_path": "secret/deep/c.go"}})
+	if evs := got(); len(evs) != 0 {
+		t.Fatalf("private file sent: %+v", evs)
+	}
+	patch := "*** Begin Patch\n*** Update File: " + filepath.Join(pub, "a.go") + "\n*** Update File: " +
+		filepath.Join(pub, "secret", "b.go") + "\n*** End Patch"
+	runAgent(t, c, "codex", "PostToolUse", map[string]any{"session_id": "s1", "cwd": pub, "tool_name": "apply_patch",
+		"tool_input": map[string]any{"command": patch}})
+	evs := got()
+	if len(evs) != 1 || strings.Join(evs[0].Paths, ",") != "a.go" {
+		t.Fatalf("events: %+v", evs)
+	}
+	if spool.Pending(spool.Dir()) {
+		t.Fatal("private file spooled")
+	}
+}

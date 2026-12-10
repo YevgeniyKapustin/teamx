@@ -79,8 +79,10 @@ handoff for its task, assembled from what it already has (no LLM): goal, latest 
 the decisions the session recorded and the files it changed. The first new session on that
 task, by anyone, gets a short `Handoff` section at the top of its digest; `team_handoff`
 returns the latest handoffs of a task in full. A touch that arrives after the session closed
-(from the spool) adds its files to the handoff and leaves the session closed. Handoffs are
-kept for 30 days (`--handoff-retention`).
+(from the spool) adds its files to the handoff and leaves the session closed. The same holds
+for a session closed by `--session-idle` that edits a file before its next prompt: the edit
+is recorded but makes no overlaps, for it or for others, until the next prompt reopens the
+session. Handoffs are kept for 30 days (`--handoff-retention`).
 
 ## Security: no authentication
 

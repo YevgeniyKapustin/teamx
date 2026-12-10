@@ -346,6 +346,14 @@ func (s *Service) HandleEvent(ctx context.Context, ev api.Event) (api.EventRespo
 				if old != hash {
 					return errf(http.StatusConflict, "event_id %q was already used for a different event", ev.EventID)
 				}
+				if ev.Type == api.Touch && ev.Source != "" {
+					// a live touch whose answer was lost comes back from the spool: the overlaps
+					// that answer claimed were never seen, so they are released for the next prompt
+					resp = api.EventResponse{Duplicate: true}
+					_, err := tx.Exec(ctx, "DELETE FROM overlap_seen WHERE session_id=$1 AND event_id=$2",
+						clip(ev.SessionID, 128), ev.EventID)
+					return err
+				}
 				if len(raw) > 0 {
 					_ = json.Unmarshal(raw, &resp)
 				}
@@ -652,7 +660,7 @@ func (s *Service) digest(ctx context.Context, tx pgx.Tx, x *session) (string, st
 	lines = append(lines, handoffLines(h)...)
 	// every repository the session touched: a spooled or observed touch of a sibling
 	// repository waits for this prompt too
-	ovs, err := s.overlaps(ctx, tx, x, "", nil, true)
+	ovs, err := s.overlaps(ctx, tx, x, "", nil, true, "")
 	if err != nil {
 		return "", "", err
 	}
@@ -983,7 +991,7 @@ func (s *Service) updates(ctx context.Context, tx pgx.Tx, x *session) (string, s
 	}
 	// every repository the session touched: a spooled or observed touch of a sibling
 	// repository waits for this prompt too
-	ovs, err := s.overlaps(ctx, tx, x, "", nil, true)
+	ovs, err := s.overlaps(ctx, tx, x, "", nil, true, "")
 	if err != nil {
 		return "", "", err
 	}

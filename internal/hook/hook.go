@@ -123,14 +123,14 @@ func run(agent, native string, stdin io.Reader, stdout io.Writer, c *client.Clie
 	evs = splitTouches(evs)
 	// a public session may still edit a file of a private repository or directory: that touch
 	// stays on this machine
-	observer := len(a.Render(native, api.EventResponse{Context: "x", Notice: "x"})) == 0
+	observer := a.Observer(native)
 	kept := evs[:0]
 	for _, ev := range evs {
 		if ev.EventID == "" {
 			fill(ev, a.Name())
 		}
 		if ev.Type == api.Touch {
-			if privacy.Why(ev.Cwd, ev.Repo) != "" {
+			if !publicPaths(ev) {
 				continue
 			}
 			if observer && ev.Source == "" {
@@ -206,7 +206,9 @@ const (
 )
 
 // frameTag matches an opening or closing teamx frame tag in any letter case and spacing.
-var frameTag = regexp.MustCompile(`(?i)<(\s*/?\s*)(teamx-team-(?:context|data))(\s*)>`)
+// Only the name is defused (a zero-width space after it), so attributes, "/>" and the rest
+// of the tag stay as they were and cannot complete a frame tag either.
+var frameTag = regexp.MustCompile(`(?i)<(\s*/?\s*)(teamx-team-(?:context|data))`)
 
 // frame wraps the team context in tags with a preamble; tags inside the text are defused so
 // a teammate's text cannot close the frame early.
@@ -214,7 +216,7 @@ func frame(ctx string) string {
 	if strings.TrimSpace(ctx) == "" {
 		return ""
 	}
-	ctx = frameTag.ReplaceAllString(ctx, "<${1}${2}\u200b${3}>")
+	ctx = frameTag.ReplaceAllString(ctx, "<${1}${2}\u200b")
 	return frameOpen + "\n" + framePreamble + "\n\n" + ctx + "\n" + frameClose
 }
 
@@ -324,6 +326,24 @@ func splitTouches(evs []*api.Event) []*api.Event {
 		}
 	}
 	return out
+}
+
+// publicPaths drops the files of a touch that lie in a private repository or directory (the
+// privacy of each file's own directory, not only of the repository root: private_paths may
+// name a subdirectory) and reports whether any file is left. ev.Cwd is the repository root
+// splitTouches set.
+func publicPaths(ev *api.Event) bool {
+	if privacy.Why(ev.Cwd, ev.Repo) != "" {
+		return false
+	}
+	kept := ev.Paths[:0]
+	for _, p := range ev.Paths {
+		if privacy.Why(filepath.Dir(filepath.Join(ev.Cwd, filepath.FromSlash(p))), ev.Repo) == "" {
+			kept = append(kept, p)
+		}
+	}
+	ev.Paths = kept
+	return len(kept) > 0
 }
 
 // realPath resolves symbolic links in the existing part of p (git reports resolved roots).

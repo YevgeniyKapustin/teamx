@@ -208,6 +208,11 @@ func (Adapter) ParseAll(native string, input []byte) ([]*api.Event, error) {
 	return []*api.Event{ev}, nil
 }
 
+// Observer: only the hooks Render answers can show the server's answer.
+func (Adapter) Observer(native string) bool {
+	return native != "pre_llm_call"
+}
+
 // Render implements adapter.Adapter: only pre_llm_call can inject. resp.Notice is not
 // rendered: a Hermes shell hook has no channel to the person (stdout is context or a block,
 // stderr goes to the debug log), so the inbox rule in the context asks the agent to show it.
