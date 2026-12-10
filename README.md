@@ -122,7 +122,27 @@ Docker compose reads `POSTGRES_PASSWORD`, `TEAMX_BIND` and `TEAMX_PORT` from `.e
 
 `team_now` (what teammates are doing), `team_ask` (ask a teammate), `team_reply` (answer a
 question addressed to you), `team_inbox` (questions to and from you in full), `team_remember`
-(record a decision, finding or lesson).
+(record a decision, finding or lesson), `team_standup` (per person: sessions, decisions and
+questions of the last hours or days).
+
+## For humans
+
+The same team data from a terminal, no agent needed. Your name and e-mail come from git and
+the repository from the current directory, exactly as for the hooks; every command takes
+`--json` for scripts.
+
+| Command | What it does |
+|---|---|
+| `teamx now [--repo R] [--task T] [--all]` | who is doing what: goal, plan, latest result per session |
+| `teamx ask <name> <question…>` | asks a teammate: an answer from their stored context at once, their live answer later |
+| `teamx inbox` | questions to you (with the `reply` command to copy) and the outcome of yours |
+| `teamx reply <id> <answer…>` | answers a question; the first answer stands |
+| `teamx remember <text…> [--kind decision\|finding\|lesson]` | records knowledge for the repository |
+| `teamx watch [--repo R] [--all] [--turns]` | live feed: new sessions, goals, decisions, questions, answers, endings; Ctrl-C stops |
+| `teamx standup [--since 24h] [--user U] [--all]` | per person: tasks, sessions with goal and result, decisions, questions (stored data, no model) |
+| `teamx doctor` | checks the server (URL and its source, version, latency, VPN hint), the hooks and MCP of Claude, Codex and Hermes (read-only), identity, repository and task, the spool and the circuit breaker; each line is `ok`, `warn` or `fail` with a fix, exit code 1 on any `fail` |
+
+`teamx doctor` is the first thing to run when the agents seem not to see the team.
 
 ## Privacy
 
@@ -148,7 +168,8 @@ original response is replayed; the same id with other content is `409`).
 | `POST /v1/reply` | answer a question (the first answer stands) |
 | `POST /v1/remember` | record a decision / finding / lesson |
 | `GET /v1/inbox?user=` | questions to and from a person |
-| `GET /v1/feed?repo=&since_id=&limit=` | events after a cursor |
+| `GET /v1/feed?repo=&since_id=&limit=` | events after a cursor; `?tail=N` the newest N |
+| `GET /v1/standup?since=24h&repo=&user=` | per person: sessions, decisions, questions in the window (up to 30 d) |
 
 Questions expire after `--question-ttl` (default 24 h) and the asker sees `queued_expired`;
 a late answer is still delivered. Chains of questions asked while answering questions are
