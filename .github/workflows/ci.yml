@@ -91,7 +91,29 @@ jobs:
       - name: hook command lines start teamx.exe in Git Bash, PowerShell, cmd.exe and Hermes's splitter
         shell: pwsh
         run: |
-          $exe = Join-Path (Join-Path $env:RUNNER_TEMP 'teamx bin') 'teamx.exe'
+          $path0 = $env:PATH
+          $installed = Join-Path (Join-Path $env:RUNNER_TEMP 'teamx bin') 'teamx.exe'
+          # a path with a space works only through its 8.3 short name; volumes without short
+          # names (the runner's D:) must get the clear refusal instead of a broken hook
+          $spaced = 'C:\teamx ci\bin'
+          New-Item -ItemType Directory -Force $spaced | Out-Null
+          Copy-Item $installed "$spaced\teamx.exe"
+          $env:CLAUDE_CONFIG_DIR = Join-Path $env:RUNNER_TEMP 'spaced-claude'
+          $env:PATH = "$env:SystemRoot\System32"
+          foreach ($p in $installed, "$spaced\teamx.exe") {
+            $out = & $p install --agent claude 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0) {
+              $cmd = (Get-Content -Raw "$env:CLAUDE_CONFIG_DIR\settings.json" | ConvertFrom-Json).hooks.SessionStart[0].hooks[0].command
+              if (($cmd -replace ' hook --agent claude SessionStart$', '') -match ' ') { Write-Error "unexpected command for ${p}: $cmd"; exit 1 }
+              "${p}: 8.3 name used: $cmd"
+            } elseif ($out -match 'TEAMX_BIN_DIR') { "${p}: refused with a hint (no 8.3 name on this volume)" }
+            else { Write-Error "unexpected failure for ${p}: $out"; exit 1 }
+            & $p uninstall --agent claude | Out-Null
+          }
+          $env:PATH = $path0
+          $exe = Join-Path (Join-Path $env:RUNNER_TEMP 'teamx-hooks') 'teamx.exe'
+          New-Item -ItemType Directory -Force (Split-Path $exe) | Out-Null
+          Copy-Item $installed $exe
           $cfg = Join-Path $env:RUNNER_TEMP 'agents'
           $env:CLAUDE_CONFIG_DIR = "$cfg\claude"; $env:CODEX_HOME = "$cfg\codex"; $env:HERMES_HOME = "$cfg\hermes"
           New-Item -ItemType Directory -Force $env:CLAUDE_CONFIG_DIR, $env:CODEX_HOME, $env:HERMES_HOME | Out-Null
