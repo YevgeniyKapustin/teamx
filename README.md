@@ -14,12 +14,14 @@ One static binary does everything:
 |---|---|
 | `teamx serve` | HTTP API server on Postgres |
 | `teamx hook --agent <agent> <Event>` | agent hook: native hook JSON on stdin, native output on stdout |
-| `teamx mcp --agent <agent>` | stdio MCP server: `team_now`, `team_ask`, `team_reply`, `team_inbox`, `team_remember`, `team_handoff` |
+| `teamx mcp --agent <agent>` | stdio MCP server: `team_now`, `team_search`, `team_ask`, `team_reply`, `team_inbox`, `team_remember`, `team_handoff`, `team_standup` |
+| `teamx now\|ask\|inbox\|reply\|remember\|watch\|standup\|search` | the team from a terminal, no agent needed ([For humans](#for-humans)) |
+| `teamx doctor` | checks the server, identity, private mode and every agent's hooks and MCP, with a fix per problem |
 | `teamx install --agent claude\|codex\|hermes [--scope user\|project] [--project-dir DIR] [--url URL] [--dry-run]` | wire hooks + MCP into the agent's settings (`--scope project` is Claude Code only) |
 | `teamx uninstall --agent <agent> [--scope user\|project] [--project-dir DIR] [--dry-run]` | remove exactly that |
 | `teamx healthcheck [--url URL]` | exit 0 when `GET /health` answers 200 (used by the compose healthcheck); prints the URL and where it came from, the server version and the latency, or what failed (DNS, refused, timeout, HTTP status) with a hint |
 | `teamx spool flush` | deliver events queued locally by short-lived hooks (Codex `SessionEnd`) |
-| `teamx version` | print the version |
+| `teamx version` | print the version (also in `GET /health`) |
 
 ## How it works
 
@@ -34,6 +36,30 @@ returns a short digest of what teammates are doing; on every prompt only what ch
 `team_ask` needs no LLM on the server: it returns the stored summaries, decisions and
 transcript fragments that match the question, and the asking agent composes the answer. The
 question also lands in the teammate's session, so a live answer can follow.
+
+## What the team gets
+
+- **Context.** Every session starts with a short digest of what teammates are doing and gets
+  only what is new on each prompt.
+- **Overlaps.** Two people editing the same file or working on the same task both hear it once,
+  in the agent's context and as a one-line notice; nothing is locked (below).
+- **Handoffs.** A closed session leaves goal, result, plan, decisions and files for the next
+  session on its task, whoever starts it (below).
+- **Questions.** `team_ask` / `teamx ask` answers at once from the teammate's stored context and
+  puts the question into their session for a live answer; replies come back as a notice.
+- **Search.** `team_search` / `teamx search` finds decisions and session summaries in every
+  repository ([Search](#search)).
+- **Standup.** `team_standup` / `teamx standup` lists per person what sessions, decisions and
+  questions the last hours or days held, from stored data, no model.
+- **People's terminal.** `teamx now`, `inbox`, `reply`, `remember` and `watch` give the same team
+  data without an agent ([For humans](#for-humans)).
+- **Private mode.** A session in a private repository or directory reads the team and sends
+  nothing ([Private mode](#private-mode)).
+- **Doctor.** `teamx doctor` says what is not wired and how to fix it.
+
+Upgrading from v0.1: run `teamx install --agent <name>` again for each agent. The edit hook
+behind overlaps is new and older installs lack it; `teamx doctor` shows an `edit hook` warning
+until then. Agent support per feature: [docs/agents.md](docs/agents.md#capabilities-at-a-glance).
 
 ## Overlaps and handoffs
 
@@ -160,7 +186,7 @@ the repository from the current directory, exactly as for the hooks; every comma
 | `teamx remember <text…> [--kind decision\|finding\|lesson]` | records knowledge for the repository |
 | `teamx watch [--repo R] [--all] [--turns]` | live feed: new sessions, goals, decisions, questions, answers, endings; Ctrl-C stops |
 | `teamx standup [--since 24h] [--user U] [--all]` | per person: tasks, sessions with goal and result, decisions, questions (stored data, no model) |
-| `teamx doctor` | checks the server (URL and its source, version, latency, VPN hint), the hooks and MCP of Claude, Codex and Hermes (read-only), identity, repository and task, the spool and the circuit breaker; each line is `ok`, `warn` or `fail` with a fix, exit code 1 on any `fail` |
+| `teamx doctor` | checks the server (URL and its source, version, latency, VPN hint), the hooks (the v0.2 edit hook on its own line) and MCP of Claude, Codex and Hermes (read-only), identity, repository and task, private mode, the spool and the circuit breaker; each line is `ok`, `warn` or `fail` with a fix, exit code 1 on any `fail` |
 
 `teamx doctor` is the first thing to run when the agents seem not to see the team.
 
@@ -177,7 +203,8 @@ is visible to the whole team.
 A private session gets the team block at start and can read (`team_now`, `team_search`,
 `team_inbox`, `teamx search`), but sends nothing about itself: no registration, goal, result,
 decision or transcript, and nothing in the local spool; `team_ask`, `team_reply` and
-`team_remember` answer with an explicit error. It is decided on the client; the server is
+`team_remember`, like `teamx ask`, `reply` and `remember` run in that directory, answer with an
+explicit error that names the reason. `teamx doctor` shows whether private mode is on here. It is decided on the client; the server is
 unchanged. Turn it on for a shell or session with `TEAMX_PRIVATE=1`, or in the client config
 (`~/.config/teamx/config.json`, or `TEAMX_CONFIG`):
 

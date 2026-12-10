@@ -18,6 +18,7 @@ import (
 	"github.com/enyonee/teamx/internal/client"
 	"github.com/enyonee/teamx/internal/hook"
 	"github.com/enyonee/teamx/internal/ident"
+	"github.com/enyonee/teamx/internal/privacy"
 	"github.com/enyonee/teamx/internal/spool"
 )
 
@@ -95,7 +96,7 @@ func renderDoctor(checks []check) string {
 
 func runDoctor(cwd string, timeout time.Duration) []check {
 	checks := []check{checkServer(timeout)}
-	checks = append(checks, checkIdentity(cwd), checkRepo(cwd))
+	checks = append(checks, checkIdentity(cwd), checkRepo(cwd), checkPrivate(cwd))
 	if hook.Disabled() {
 		checks = append(checks, warn("switch", "TEAMX=off is set: every hook does nothing", "unset TEAMX to turn teamx back on"))
 	}
@@ -351,7 +352,7 @@ func checkAgent(agent, cwd string) []check {
 	default:
 		var missing []string
 		for _, e := range a.NativeEvents() {
-			if len(byEvent[e]) == 0 {
+			if len(byEvent[e]) == 0 && e != editEvent[agent] {
 				missing = append(missing, e)
 			}
 		}
@@ -362,11 +363,19 @@ func checkAgent(agent, cwd string) []check {
 			out = append(out, fail(hooksName, "hooks call "+bin+", which no longer exists",
 				"reinstall with the current binary: "+install))
 		case len(missing) > 0:
-			out = append(out, warn(hooksName, fmt.Sprintf("%d of %d events wired, missing %s",
-				len(a.NativeEvents())-len(missing), len(a.NativeEvents()), strings.Join(missing, ", ")), install))
+			total := len(a.NativeEvents()) - 1 // the edit hook is checked on its own line
+			out = append(out, warn(hooksName, fmt.Sprintf("%d of %d session events wired, missing %s",
+				total-len(missing), total, strings.Join(missing, ", ")), install))
 		default:
-			out = append(out, ok(hooksName, fmt.Sprintf("all %d events wired (%s), binary %s",
-				len(a.NativeEvents()), strings.Join(files, ", "), bin)))
+			out = append(out, ok(hooksName, fmt.Sprintf("session events wired (%s), binary %s",
+				strings.Join(files, ", "), bin)))
+		}
+		// the edit hook came with v0.2: hooks installed by an older teamx lack it
+		if e := editEvent[agent]; len(byEvent[e]) == 0 {
+			out = append(out, warn(agent+" edit hook", e+" is not wired: overlaps with teammates' edits are "+
+				"not reported (the hook came with teamx v0.2; older installs lack it)", "reinstall: "+install))
+		} else {
+			out = append(out, ok(agent+" edit hook", e+" wired: edited files are reported, overlaps come back"))
 		}
 	}
 	if where := mcpConfigured(agent, f); where != "" {
@@ -375,6 +384,19 @@ func checkAgent(agent, cwd string) []check {
 		out = append(out, warn(mcpName, "the teamx MCP server is not configured: the agent has no team_* tools", install))
 	}
 	return out
+}
+
+// editEvent is the native hook that reports edited files (overlaps), per agent.
+var editEvent = map[string]string{"claude": "PostToolUse", "codex": "PostToolUse", "hermes": "post_tool_call"}
+
+// checkPrivate shows whether sessions started here are private: they read the team, publish nothing.
+func checkPrivate(cwd string) check {
+	if why := privacy.Why(cwd, ident.Repo(cwd)); why != "" {
+		return ok("private mode", "on here ("+why+"): sessions read the team's context but publish nothing, "+
+			"and ask, reply and remember are refused")
+	}
+	return ok("private mode", "off here: sessions publish their goal, progress and decisions to the team "+
+		"(TEAMX_PRIVATE=1, private_repos or private_paths turn it on)")
 }
 
 // hookBinary is the executable named by the first teamx hook command.

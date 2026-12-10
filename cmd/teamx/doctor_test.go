@@ -20,7 +20,7 @@ func doctorEnv(t *testing.T) (home, bin string) {
 	home = t.TempDir()
 	t.Setenv("HOME", home)
 	for _, k := range []string{"XDG_CONFIG_HOME", "XDG_STATE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERMES_HOME",
-		"TEAMX_URL", "TEAMX_CONFIG", "TEAMX", "TEAMX_REPO", "TEAMX_TASK"} {
+		"TEAMX_URL", "TEAMX_CONFIG", "TEAMX", "TEAMX_REPO", "TEAMX_TASK", "TEAMX_PRIVATE"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("TEAMX_SPOOL", filepath.Join(home, "spool"))
@@ -132,6 +132,30 @@ func TestDoctorInstalledAgents(t *testing.T) {
 	if strings.Contains(out, "warn  claude") || strings.Contains(out, "warn  codex") || strings.Contains(out, "warn  hermes") {
 		t.Fatalf("unexpected agent warning:\n%s", out)
 	}
+	mustHave(t, out, "ok    claude edit hook", "ok    codex edit hook", "ok    hermes edit hook", "ok    private mode", "off here")
+
+	// hooks installed by teamx v0.1 have no edit hook: doctor asks for a reinstall
+	codexHooks := filepath.Join(home, "codex", "hooks.json")
+	b, err := os.ReadFile(codexHooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatal(err)
+	}
+	delete(doc["hooks"], "PostToolUse")
+	if b, err = json.Marshal(doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexHooks, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEAMX_PRIVATE", "1")
+	out, _ = doctor(t)
+	mustHave(t, out, "ok    codex hooks", "warn  codex edit hook", "PostToolUse is not wired",
+		"fix: reinstall: teamx install --agent codex", "ok    private mode", "on here (TEAMX_PRIVATE is set)")
+	t.Setenv("TEAMX_PRIVATE", "")
 
 	// one agent loses its MCP entry, another its binary
 	if err := os.WriteFile(filepath.Join(home, "codex", "config.toml"), []byte("model = \"x\"\n"), 0o600); err != nil {

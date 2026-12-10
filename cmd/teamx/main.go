@@ -23,6 +23,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -39,7 +40,18 @@ import (
 	"github.com/enyonee/teamx/internal/spool"
 )
 
+// version is set at release build time (-X main.version=...); a `go install …@vX.Y.Z` build
+// takes the module version instead, so /health and `teamx version` name it either way.
 var version = "dev"
+
+func init() {
+	if version != "dev" {
+		return
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		version = bi.Main.Version
+	}
+}
 
 const usage = `teamx — shared working context for a team's coding agents
 

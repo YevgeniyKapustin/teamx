@@ -16,6 +16,7 @@ import (
 	"github.com/enyonee/teamx/internal/client"
 	"github.com/enyonee/teamx/internal/core"
 	"github.com/enyonee/teamx/internal/ident"
+	"github.com/enyonee/teamx/internal/privacy"
 	"github.com/enyonee/teamx/internal/redact"
 )
 
@@ -32,6 +33,17 @@ type cli struct {
 const cliAgent = "cli"
 
 func (x *cli) actor() api.Actor { return ident.Actor(x.cwd, cliAgent) }
+
+// refusePrivate stops a command that sends something to the team when this directory is
+// private, as the MCP tools and hooks do; reading commands are not affected.
+func (x *cli) refusePrivate(cmd string) error {
+	if why := privacy.Why(x.cwd, ident.Repo(x.cwd)); why != "" {
+		return fmt.Errorf("teamx %s is off here: this directory is private (%s), nothing is sent to the team. "+
+			"Reading (now, search, inbox, standup, watch) works; to share, run it outside the private "+
+			"directory or repository, or unset TEAMX_PRIVATE", cmd, why)
+	}
+	return nil
+}
 
 // parseFlags parses flags that may stand anywhere on the line (`teamx ask bob "why?" --json`)
 // and returns the remaining arguments.
@@ -222,6 +234,9 @@ func (x *cli) ask(args []string) error {
 	if len(rest) < 2 {
 		return errors.New(`usage: teamx ask <name|e-mail> <question…> [--json]   (names come from "teamx now")`)
 	}
+	if err := x.refusePrivate("ask"); err != nil {
+		return err
+	}
 	to, question := rest[0], strings.Join(rest[1:], " ")
 	var out api.AskResponse
 	err = x.call("POST", "/v1/ask", api.AskRequest{Actor: x.actor(), ToUser: to, Question: redact.String(question),
@@ -318,6 +333,9 @@ func (x *cli) reply(args []string) error {
 	if len(rest) < 2 {
 		return errors.New("usage: teamx reply <question id> <answer…> [--json]   (ids: teamx inbox)")
 	}
+	if err := x.refusePrivate("reply"); err != nil {
+		return err
+	}
 	id, err := strconv.ParseInt(strings.TrimPrefix(rest[0], "#"), 10, 64)
 	if err != nil || id <= 0 {
 		return fmt.Errorf("%q is not a question id: see `teamx inbox`", rest[0])
@@ -352,6 +370,9 @@ func (x *cli) remember(args []string) error {
 	text := strings.TrimSpace(strings.Join(rest, " "))
 	if text == "" {
 		return errors.New("usage: teamx remember <text…> [--kind decision|finding|lesson] [--json]")
+	}
+	if err := x.refusePrivate("remember"); err != nil {
+		return err
 	}
 	if !contains(api.KnowledgeKinds, *kind) {
 		return fmt.Errorf("--kind must be one of %s, got %q", strings.Join(api.KnowledgeKinds, ", "), *kind)
