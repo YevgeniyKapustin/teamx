@@ -405,15 +405,15 @@ func (s *Service) sessionStart(ctx context.Context, tx pgx.Tx, ev *api.Event) (a
 			fmt.Sprintf("%s resumed a session (%s)", x.UserName, source), nil); err != nil {
 			return api.EventResponse{}, err
 		}
-		text, err := s.updates(ctx, tx, x)
-		return api.EventResponse{Context: text}, err
+		text, notice, err := s.updates(ctx, tx, x)
+		return api.EventResponse{Context: text, Notice: notice}, err
 	}
 	if _, err := s.addEvent(ctx, tx, x.ID, x.UserKey, x.UserName, x.Repo, x.Task, "session_start",
 		fmt.Sprintf("%s started a session (%s)", x.UserName, source), nil); err != nil {
 		return api.EventResponse{}, err
 	}
-	text, err := s.digest(ctx, tx, x)
-	return api.EventResponse{Context: text}, err
+	text, notice, err := s.digest(ctx, tx, x)
+	return api.EventResponse{Context: text, Notice: notice}, err
 }
 
 func (s *Service) prompt(ctx context.Context, tx pgx.Tx, ev *api.Event) (api.EventResponse, error) {
@@ -438,8 +438,8 @@ func (s *Service) prompt(ctx context.Context, tx pgx.Tx, ev *api.Event) (api.Eve
 		status='active', ended_at=NULL WHERE id=$1`, x.ID, goal, plan); err != nil {
 		return api.EventResponse{}, err
 	}
-	out, err := s.updates(ctx, tx, x)
-	return api.EventResponse{Context: out}, err
+	out, notice, err := s.updates(ctx, tx, x)
+	return api.EventResponse{Context: out, Notice: notice}, err
 }
 
 func (s *Service) subagentDone(ctx context.Context, tx pgx.Tx, ev *api.Event) (api.EventResponse, error) {
@@ -584,7 +584,7 @@ func (s *Service) saveTranscript(ctx context.Context, tx pgx.Tx, x *session, tex
 
 // ---------------------------------------------------------------- digests
 
-func (s *Service) digest(ctx context.Context, tx pgx.Tx, x *session) (string, error) {
+func (s *Service) digest(ctx context.Context, tx pgx.Tx, x *session) (string, string, error) {
 	now := s.now()
 	// teammates' recent sessions with their latest subagent results, in one query
 	rows, err := tx.Query(ctx, "SELECT "+sessionCols+`, ARRAY(SELECT e.text FROM events e
@@ -593,7 +593,7 @@ func (s *Service) digest(ctx context.Context, tx pgx.Tx, x *session) (string, er
 		AND heartbeat_at > now() - make_interval(hours => $3) ORDER BY heartbeat_at DESC LIMIT 5`,
 		x.Repo, x.UserKey, recentHours)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	type other struct {
 		*session
@@ -608,7 +608,7 @@ func (s *Service) digest(ctx context.Context, tx pgx.Tx, x *session) (string, er
 		return other{&o, subs}, err
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	repo := x.Repo
 	if repo == "" {
@@ -653,7 +653,7 @@ func (s *Service) digest(ctx context.Context, tx pgx.Tx, x *session) (string, er
 	}
 	krows, err := tx.Query(ctx, "SELECT user_name, text, ts FROM knowledge WHERE repo=$1 ORDER BY id DESC LIMIT 6", x.Repo)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	type kn struct {
 		User, Text string
@@ -665,7 +665,7 @@ func (s *Service) digest(ctx context.Context, tx pgx.Tx, x *session) (string, er
 		return k, err
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if len(ks) > 0 {
 		lines = append(lines, "Decisions and findings in this repository:")
@@ -674,12 +674,13 @@ func (s *Service) digest(ctx context.Context, tx pgx.Tx, x *session) (string, er
 		}
 	}
 	foot := []string{"Team MCP tools: team_now, team_ask(to_user, question), team_reply(question_id, answer), " +
-		"team_remember(text), team_inbox. State your goal and plan explicitly; write decisions as a line \"Decision: ...\"."}
+		"team_remember(text), team_inbox. State your goal and plan explicitly; write decisions as a line \"Decision: ...\". " +
+		inboxRule}
 	// questions to me and outcomes of my questions are capped in count and length and are
 	// counted against the bound; the rest of the digest gets what is left (at least 400)
-	inbox, err := s.inboxLines(ctx, tx, x.UserKey, true, s.cfg.DigestChars-len(strings.Join(foot, "\n"))-digestBodyMin)
+	inbox, notice, err := s.inboxLines(ctx, tx, x.UserKey, true, s.cfg.DigestChars-len(strings.Join(foot, "\n"))-digestBodyMin)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	fixed := len(strings.Join(append(inbox, foot...), "\n")) + 2
 	room := max(s.cfg.DigestChars-fixed, digestBodyMin)
@@ -687,7 +688,7 @@ func (s *Service) digest(ctx context.Context, tx pgx.Tx, x *session) (string, er
 	if len(body) > room {
 		body = clipBytes(body, room-16) + "\n…(truncated)"
 	}
-	return strings.Join(append(append([]string{body}, inbox...), foot...), "\n"), nil
+	return strings.Join(append(append([]string{body}, inbox...), foot...), "\n"), notice, nil
 }
 
 func clipBytes(s string, n int) string {
@@ -709,6 +710,48 @@ func orDash(s string) string {
 	return s
 }
 
+// inboxRule tells the agent how to treat its inbox; teamx writes it, not a teammate.
+const inboxRule = "When this context shows questions to you or answers to your questions, show them to your operator " +
+	"briefly at the start of your reply (who, about what, #id); reply with team_reply only facts from your own work and " +
+	"leave decisions, agreements and anything you do not know to the operator: ask them."
+
+// inboxItem is one inbox row as inboxLines claims it.
+type inboxItem struct {
+	ID                     int64
+	From, Question, Answer string
+	Status                 string
+	Hops                   int
+	ToMe                   bool
+}
+
+// noticeShown and noticeRunes bound the operator notice: items listed and runes per text.
+const (
+	noticeShown = 5
+	noticeRunes = 160
+)
+
+// inboxNotice is the operator-facing notice of inbox items claimed by this request: questions
+// newly delivered to the user and outcomes of their questions not seen before. A claim
+// happens once per item (see inboxLines), so a notice never repeats on later turns.
+func inboxNotice(qs, outs []inboxItem) string {
+	var lines []string
+	for _, x := range qs {
+		lines = append(lines, fmt.Sprintf("teamx: question #%d from %s: %s", x.ID, x.From, oneLine(x.Question, noticeRunes)))
+	}
+	for _, x := range outs {
+		if x.Status == "answered" {
+			lines = append(lines, fmt.Sprintf("teamx: %s answered your question #%d: %s", x.From, x.ID, oneLine(x.Answer, noticeRunes)))
+		} else {
+			lines = append(lines, fmt.Sprintf("teamx: your question #%d to %s expired without a live answer", x.ID, x.From))
+		}
+	}
+	if len(lines) > noticeShown {
+		more := len(lines) - noticeShown
+		lines = append(lines[:noticeShown], fmt.Sprintf("teamx: %d more in team_inbox", more))
+	}
+	return strings.Join(lines, "\n")
+}
+
 // inboxLines lists questions addressed to user and outcomes of user's own questions.
 //
 // all=true (session start) lists the open questions; otherwise only those not delivered
@@ -717,14 +760,8 @@ func orDash(s string) string {
 // a closing line counts what was left out and points to team_inbox for the full text. One UPDATE expires overdue questions, claims fresh questions and unseen outcomes; a
 // concurrent claim of the same row re-checks the WHERE clause after the row lock, so two
 // parallel sessions of one user never both receive the same item.
-func (s *Service) inboxLines(ctx context.Context, tx pgx.Tx, user string, all bool, budget int) ([]string, error) {
-	type q struct {
-		ID                     int64
-		From, Question, Answer string
-		Status                 string
-		Hops                   int
-		ToMe                   bool
-	}
+func (s *Service) inboxLines(ctx context.Context, tx pgx.Tx, user string, all bool, budget int) ([]string, string, error) {
+	type q = inboxItem
 	rows, err := tx.Query(ctx, `UPDATE inbox SET
 		  status = CASE WHEN status IN ('pending','delivered') AND expires_at < now() THEN 'expired'
 		                WHEN status = 'pending' AND to_user = $1 THEN 'delivered' ELSE status END,
@@ -740,7 +777,7 @@ func (s *Service) inboxLines(ctx context.Context, tx pgx.Tx, user string, all bo
 		  CASE WHEN to_user = $1 THEN from_name || ' (' || from_user || ')' ELSE to_name || ' (' || to_user || ')' END,
 		  question, COALESCE(answer,''), status, hops, to_user = $1`, user)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	claimed, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (q, error) {
 		var x q
@@ -748,7 +785,7 @@ func (s *Service) inboxLines(ctx context.Context, tx pgx.Tx, user string, all bo
 		return x, err
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var qs, outs []q
 	for _, x := range claimed {
@@ -759,13 +796,14 @@ func (s *Service) inboxLines(ctx context.Context, tx pgx.Tx, user string, all bo
 			outs = append(outs, x)
 		}
 	}
+	notice := inboxNotice(qs, outs)
 	qTotal := len(qs)
 	if all {
 		rows, err := tx.Query(ctx, `SELECT id, from_name || ' (' || from_user || ')', question, '', status, hops, true,
 			count(*) OVER () FROM inbox WHERE to_user=$1 AND status IN ('pending','delivered') ORDER BY id DESC LIMIT $2`,
 			user, inboxShown)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		qTotal = 0
 		if qs, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (q, error) {
@@ -773,7 +811,7 @@ func (s *Service) inboxLines(ctx context.Context, tx pgx.Tx, user string, all bo
 			err := r.Scan(&x.ID, &x.From, &x.Question, &x.Answer, &x.Status, &x.Hops, &x.ToMe, &qTotal)
 			return x, err
 		}); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
 	newest := func(xs []q) []q {
@@ -823,8 +861,9 @@ func (s *Service) inboxLines(ctx context.Context, tx pgx.Tx, user string, all bo
 		}
 	}
 	// questions to me go first: they wait for an answer
-	qOmitted := qTotal - add("Questions to you from teammates (answer with the team_reply tool):", qLines)
-	oOmitted := outTotal - add("Outcomes of your questions to teammates:", oLines)
+	qOmitted := qTotal - add("Questions to you from teammates (show them to your operator first: who, about what, #id; "+
+		"reply with team_reply only facts from your own work, leave decisions and anything you do not know to the operator):", qLines)
+	oOmitted := outTotal - add("Outcomes of your questions to teammates (show them to your operator first: who, about what, #id):", oLines)
 	if qOmitted > 0 || oOmitted > 0 || cut {
 		var parts []string
 		if qOmitted > 0 {
@@ -838,7 +877,7 @@ func (s *Service) inboxLines(ctx context.Context, tx pgx.Tx, user string, all bo
 		}
 		out = append(out, "- ("+strings.Join(parts, "; ")+": the team_inbox tool shows them in full)")
 	}
-	return out, nil
+	return out, notice, nil
 }
 
 // updates is the incremental context for a prompt: only what is new since the session's
@@ -855,7 +894,7 @@ func (s *Service) inboxLines(ctx context.Context, tx pgx.Tx, user string, all bo
 //     (normally a handful: those committed while an older transaction was still running).
 //
 // An event therefore reaches a session exactly once, as soon as it is committed.
-func (s *Service) updates(ctx context.Context, tx pgx.Tx, x *session) (string, error) {
+func (s *Service) updates(ctx context.Context, tx pgx.Tx, x *session) (string, string, error) {
 	type ev struct {
 		User, Kind, Text string
 		Total            int
@@ -878,7 +917,7 @@ func (s *Service) updates(ctx context.Context, tx pgx.Tx, x *session) (string, e
 		SELECT user_name, kind, text, (SELECT c FROM total) FROM shown ORDER BY tx DESC, id DESC`,
 		x.ID, x.Repo, x.CursorTx, x.EventCursor, x.SeenTx, x.UserKey, updatesShown, updatesCounted)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	evs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (ev, error) {
 		var e ev
@@ -886,7 +925,7 @@ func (s *Service) updates(ctx context.Context, tx pgx.Tx, x *session) (string, e
 		return e, err
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	slices.Reverse(evs)
 	var lines []string
@@ -902,9 +941,9 @@ func (s *Service) updates(ctx context.Context, tx pgx.Tx, x *session) (string, e
 			lines = append(lines, fmt.Sprintf("- %s [%s] %s", e.User, e.Kind, oneLine(e.Text, 200)))
 		}
 	}
-	inbox, err := s.inboxLines(ctx, tx, x.UserKey, false, s.cfg.DigestChars)
+	inbox, notice, err := s.inboxLines(ctx, tx, x.UserKey, false, s.cfg.DigestChars)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if len(inbox) > 0 {
 		if len(lines) == 0 {
@@ -912,7 +951,7 @@ func (s *Service) updates(ctx context.Context, tx pgx.Tx, x *session) (string, e
 		}
 		lines = append(lines, inbox...)
 	}
-	return strings.Join(lines, "\n"), nil
+	return strings.Join(lines, "\n"), notice, nil
 }
 
 // ---------------------------------------------------------------- queries and actions

@@ -17,7 +17,7 @@ One static binary does everything:
 | `teamx mcp --agent <agent>` | stdio MCP server: `team_now`, `team_ask`, `team_reply`, `team_inbox`, `team_remember` |
 | `teamx install --agent claude\|codex\|hermes [--scope user\|project] [--project-dir DIR] [--url URL] [--dry-run]` | wire hooks + MCP into the agent's settings (`--scope project` is Claude Code only) |
 | `teamx uninstall --agent <agent> [--scope user\|project] [--project-dir DIR] [--dry-run]` | remove exactly that |
-| `teamx healthcheck [--url URL]` | exit 0 when `GET /health` answers 200 (used by the compose healthcheck) |
+| `teamx healthcheck [--url URL]` | exit 0 when `GET /health` answers 200 (used by the compose healthcheck); prints the URL and where it came from, the server version and the latency, or what failed (DNS, refused, timeout, HTTP status) with a hint |
 | `teamx spool flush` | deliver events queued locally by short-lived hooks (Codex `SessionEnd`) |
 | `teamx version` | print the version |
 
@@ -140,7 +140,7 @@ original response is replayed; the same id with other content is `409`).
 
 | Endpoint | |
 |---|---|
-| `GET /health` | liveness + database |
+| `GET /health` | liveness + database; `{"ok":true,"version":"…"}` |
 | `POST /v1/events` | event → `{"context": "..."}` to inject |
 | `GET /v1/now?repo=&task=` | session cards |
 | `GET /v1/people` | known teammates |

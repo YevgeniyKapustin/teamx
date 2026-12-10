@@ -14,12 +14,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -73,13 +74,13 @@ func main() {
 	case "mcp":
 		err = mcpCmd(args)
 	case "spool":
-		err = spoolCmd(args)
+		err = spoolCmd(args, os.Stdout)
 	case "healthcheck":
-		os.Exit(healthcheckCmd(args))
+		os.Exit(healthcheckCmd(args, os.Stdout, os.Stderr))
 	case "install", "uninstall":
-		err = installCmd(cmd, args)
+		err = installCmd(cmd, args, os.Stdout)
 	case "version", "--version":
-		fmt.Println("teamx", version)
+		fmt.Println(versionLine())
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	default:
@@ -141,6 +142,7 @@ func serve(args []string) error {
 			}
 		}
 	}()
+	server.Version = version
 	srv := &http.Server{Addr: *addr, Handler: server.Handler(svc, pool.Ping, log),
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second}
 	errc := make(chan error, 1)
@@ -166,50 +168,34 @@ func hookCmd(args []string) int {
 	return hook.Run(*agent, fs.Arg(0), os.Stdin, os.Stdout, os.Stderr, client.New())
 }
 
-// healthURL is --url, else the local listen address TEAMX_ADDR (as `serve` uses it), else the
-// configured client URL.
-func healthURL(flagURL string) string {
-	if flagURL != "" {
-		return strings.TrimRight(flagURL, "/")
-	}
-	if addr := os.Getenv("TEAMX_ADDR"); addr != "" {
-		host, port, err := net.SplitHostPort(addr)
-		if err == nil {
-			if host == "" || host == "0.0.0.0" || host == "::" {
-				host = "127.0.0.1"
-			}
-			return "http://" + net.JoinHostPort(host, port)
-		}
-	}
-	return client.LoadConfig().URL
-}
-
-func healthcheckCmd(args []string) int {
-	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
-	u := fs.String("url", "", "server URL (default: TEAMX_ADDR, else the client configuration)")
-	timeout := fs.Duration("timeout", 5*time.Second, "give up after this long")
-	if err := fs.Parse(args); err != nil {
-		return 1
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
-	defer cancel()
-	c := &client.Client{URL: healthURL(*u), HTTP: &http.Client{}}
-	if err := c.Do(ctx, "GET", "/health", nil, nil); err != nil {
-		fmt.Fprintln(os.Stderr, "teamx healthcheck:", err)
-		return 1
-	}
-	return 0
-}
-
-func spoolCmd(args []string) error {
+func spoolCmd(args []string, stdout io.Writer) error {
 	if len(args) != 1 || args[0] != "flush" {
 		return errors.New("usage: teamx spool flush")
 	}
-	r, err := spool.Flush(context.Background(), spool.Dir(), client.New())
-	if err == nil && (r.Sent > 0 || r.Dropped > 0 || r.Kept > 0) {
-		fmt.Printf("sent %d, dropped %d, kept %d\n", r.Sent, r.Dropped, r.Kept)
+	dir := spool.Dir()
+	c := client.New()
+	r, err := spool.Flush(context.Background(), dir, c)
+	if err != nil {
+		return err
 	}
-	return err
+	fmt.Fprint(stdout, spoolSummary(r, dir, c.URL))
+	return nil
+}
+
+// spoolSummary describes one flush for a person.
+func spoolSummary(r spool.Result, dir, url string) string {
+	if r.Sent == 0 && r.Dropped == 0 && r.Kept == 0 {
+		return fmt.Sprintf("spool: nothing queued in %s\n", dir)
+	}
+	out := fmt.Sprintf("spool: sent %d to %s, dropped %d (too old), left %d in %s\n", r.Sent, url, r.Dropped, r.Kept, dir)
+	if r.Kept > 0 {
+		out += "the server did not take the rest: check it with `teamx healthcheck`; the next hook or flush retries\n"
+	}
+	return out
+}
+
+func versionLine() string {
+	return fmt.Sprintf("teamx %s (%s, %s/%s)", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 }
 
 func mcpCmd(args []string) error {
@@ -222,7 +208,7 @@ func mcpCmd(args []string) error {
 	return s.Serve(os.Stdin, os.Stdout)
 }
 
-func installCmd(cmd string, args []string) error {
+func installCmd(cmd string, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	agent := fs.String("agent", "", "agent: "+fmt.Sprint(adapter.Names()))
 	scope := fs.String("scope", "user", "user or project")
@@ -251,19 +237,59 @@ func installCmd(cmd string, args []string) error {
 			} else {
 				p, serr := client.SaveConfig(client.Config{URL: *url})
 				if serr != nil {
-					return serr
+					err = serr
+				} else {
+					changes = append(changes, "saved server URL "+*url+" to "+p)
 				}
-				changes = append(changes, "saved server URL to "+p)
 			}
 		}
 	} else {
 		changes, err = a.Uninstall(opts)
 	}
-	for _, c := range changes {
-		fmt.Println(c)
-	}
-	if err == nil && len(changes) == 0 {
-		fmt.Println("nothing to change")
-	}
+	fmt.Fprint(stdout, installSummary(cmd, a.Name(), *scope, *dry, changes, err))
 	return err
+}
+
+// installSummary reports an install or uninstall: each change, or that nothing had to change,
+// and the next step.
+func installSummary(cmd, agent, scope string, dry bool, changes []string, err error) string {
+	var b strings.Builder
+	dryNote := ""
+	if dry {
+		dryNote = " (dry run, nothing written)"
+	}
+	fmt.Fprintf(&b, "teamx %s --agent %s --scope %s%s:\n", cmd, agent, scope, dryNote)
+	// adapters end with advice lines ("check ...") that are not changes
+	var done, advice []string
+	for _, c := range changes {
+		if strings.HasPrefix(c, "check ") {
+			advice = append(advice, c)
+		} else {
+			done = append(done, c)
+		}
+	}
+	for _, c := range done {
+		fmt.Fprintf(&b, "  - %s\n", c)
+	}
+	switch {
+	case err != nil:
+		b.WriteString("stopped on an error (printed below); only the changes listed above were made\n")
+	case len(done) == 0 && cmd == "install":
+		b.WriteString("already installed: nothing to change\n")
+	case len(done) == 0:
+		b.WriteString("not installed: nothing to remove\n")
+	case dry:
+		b.WriteString("run again without --dry-run to apply\n")
+	case cmd == "install":
+		fmt.Fprintf(&b, "done. Next: restart running %s sessions to load the hooks and the MCP tools; "+
+			"check the server with `teamx healthcheck`\n", agent)
+	default:
+		fmt.Fprintf(&b, "done. Next: restart running %s sessions to drop the hooks and the MCP tools\n", agent)
+	}
+	if err == nil {
+		for _, c := range advice {
+			fmt.Fprintf(&b, "%s\n", c)
+		}
+	}
+	return b.String()
 }

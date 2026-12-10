@@ -268,3 +268,29 @@ func TestInstallUserScopeUsesClaudeCLI(t *testing.T) {
 		t.Fatalf("reinstall ran claude: %s", calls)
 	}
 }
+
+// The notice goes to the person as systemMessage, with or without context, only on the events
+// that show it; no notice, no systemMessage.
+func TestRenderNotice(t *testing.T) {
+	a := Adapter{}
+	for _, ev := range []string{"SessionStart", "UserPromptSubmit"} {
+		var v map[string]any
+		if err := json.Unmarshal(a.Render(ev, api.EventResponse{Context: "c", Notice: "teamx: question #1"}), &v); err != nil {
+			t.Fatal(err)
+		}
+		if v["systemMessage"] != "teamx: question #1" || v["hookSpecificOutput"] == nil {
+			t.Fatalf("%s: %v", ev, v)
+		}
+		v = nil
+		_ = json.Unmarshal(a.Render(ev, api.EventResponse{Notice: "n"}), &v)
+		if v["systemMessage"] != "n" || v["hookSpecificOutput"] != nil {
+			t.Fatalf("%s notice only: %v", ev, v)
+		}
+		if out := a.Render(ev, api.EventResponse{Context: "c"}); strings.Contains(string(out), "systemMessage") {
+			t.Fatalf("%s: systemMessage without a notice: %s", ev, out)
+		}
+	}
+	if a.Render("Stop", api.EventResponse{Notice: "n"}) != nil {
+		t.Fatal("Stop must print nothing")
+	}
+}

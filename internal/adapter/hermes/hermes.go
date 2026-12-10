@@ -173,7 +173,9 @@ func (Adapter) ParseAll(native string, input []byte) ([]*api.Event, error) {
 	return []*api.Event{ev}, nil
 }
 
-// Render implements adapter.Adapter: only pre_llm_call can inject.
+// Render implements adapter.Adapter: only pre_llm_call can inject. resp.Notice is not
+// rendered: a Hermes shell hook has no channel to the person (stdout is context or a block,
+// stderr goes to the debug log), so the inbox rule in the context asks the agent to show it.
 func (Adapter) Render(native string, resp api.EventResponse) []byte {
 	if native != "pre_llm_call" || strings.TrimSpace(resp.Context) == "" {
 		return nil

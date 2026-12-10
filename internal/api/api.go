@@ -83,6 +83,9 @@ type Event struct {
 type EventResponse struct {
 	// Context is text to inject into the agent's context; empty when there is nothing new.
 	Context string `json:"context"`
+	// Notice is a short message for the person at the agent (not the model): inbox items that
+	// reached this session with this event and were never shown before; empty otherwise.
+	Notice  string `json:"notice,omitempty"`
 	Ignored bool   `json:"ignored,omitempty"`
 	// Duplicate is true when EventID was seen before and the original response is replayed.
 	Duplicate bool `json:"duplicate,omitempty"`

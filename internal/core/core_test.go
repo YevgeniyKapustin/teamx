@@ -409,3 +409,39 @@ func TestInboxBoundedInContext(t *testing.T) {
 		t.Fatalf("outcomes unbounded: %d bytes:\n%.600s", len(up), up)
 	}
 }
+
+// The operator notice lists an inbox item once: a new session re-lists an open question in its
+// digest but does not notify again; parallel sessions of one user get one notice between them.
+func TestInboxNoticeOnce(t *testing.T) {
+	s := newSvc(t, core.Config{})
+	ev(t, s, api.SessionStart, "b1", bob, nil)
+	ev(t, s, api.SessionStart, "a1", alice, nil)
+	ask, err := s.Ask(ctx, api.AskRequest{Actor: bob, ToUser: "alice", Question: "which flag gates the export?"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := ev(t, s, api.Prompt, "a1", alice, func(e *api.Event) { e.Text = "x" })
+	if !strings.Contains(r.Notice, fmt.Sprintf("question #%d from Bob", ask.QuestionID)) || !strings.Contains(r.Notice, "which flag") {
+		t.Fatalf("notice: %q", r.Notice)
+	}
+	if !strings.Contains(r.Context, "show them to your operator first") {
+		t.Fatalf("inbox heading lacks the rule:\n%s", r.Context)
+	}
+	if r := ev(t, s, api.Prompt, "a1", alice, func(e *api.Event) { e.Text = "y" }); r.Notice != "" {
+		t.Fatalf("repeated: %q", r.Notice)
+	}
+	r = ev(t, s, api.SessionStart, "a2", alice, nil)
+	if r.Notice != "" || !strings.Contains(r.Context, "which flag") || !strings.Contains(r.Context, "show them to your operator") {
+		t.Fatalf("new session: notice %q, context:\n%s", r.Notice, r.Context)
+	}
+	if _, err := s.Reply(ctx, api.ReplyRequest{Actor: alice, QuestionID: ask.QuestionID, Answer: "EXPORT_V2"}); err != nil {
+		t.Fatal(err)
+	}
+	r = ev(t, s, api.Prompt, "b1", bob, func(e *api.Event) { e.Text = "z" })
+	if !strings.Contains(r.Notice, fmt.Sprintf("answered your question #%d: EXPORT_V2", ask.QuestionID)) {
+		t.Fatalf("answer notice: %q", r.Notice)
+	}
+	if r := ev(t, s, api.Prompt, "b1", bob, func(e *api.Event) { e.Text = "w" }); r.Notice != "" {
+		t.Fatalf("answer repeated: %q", r.Notice)
+	}
+}

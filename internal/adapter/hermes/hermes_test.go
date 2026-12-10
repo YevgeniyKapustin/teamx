@@ -143,3 +143,10 @@ func TestRender(t *testing.T) {
 		t.Fatal("unexpected output")
 	}
 }
+
+// Hermes has no channel to the person: a notice alone prints nothing.
+func TestRenderNoticeUnsupported(t *testing.T) {
+	if out := (Adapter{}).Render("pre_llm_call", api.EventResponse{Notice: "n"}); out != nil {
+		t.Fatalf("%s", out)
+	}
+}

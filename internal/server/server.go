@@ -16,6 +16,9 @@ import (
 	"github.com/enyonee/teamx/internal/core"
 )
 
+// Version is the server build version reported by GET /health; main sets it.
+var Version = "dev"
+
 const (
 	maxBody = 2 << 20
 	// requestTimeout bounds every request's database work; the hook client gives up sooner.
@@ -42,7 +45,7 @@ func Handler(svc *core.Service, ping func(context.Context) error, log *slog.Logg
 			writeJSON(w, http.StatusServiceUnavailable, api.ErrorResponse{Error: "database unavailable"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": Version})
 	})
 	mux.HandleFunc("POST /v1/events", post(log, svc.HandleEvent))
 	mux.HandleFunc("POST /v1/ask", post(log, svc.Ask))

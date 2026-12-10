@@ -83,14 +83,21 @@ func (Adapter) Parse(native string, input []byte) (*api.Event, error) {
 
 // Render implements adapter.Adapter.
 func (Adapter) Render(native string, resp api.EventResponse) []byte {
-	if resp.Context == "" || (native != "SessionStart" && native != "UserPromptSubmit") {
+	if (resp.Context == "" && resp.Notice == "") || (native != "SessionStart" && native != "UserPromptSubmit") {
 		return nil
+	}
+	out := map[string]any{}
+	if resp.Context != "" {
+		out["hookSpecificOutput"] = map[string]string{"hookEventName": native, "additionalContext": resp.Context}
+	}
+	if resp.Notice != "" {
+		// systemMessage is shown to the person, not to the model
+		out["systemMessage"] = resp.Notice
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	_ = enc.Encode(map[string]any{"hookSpecificOutput": map[string]string{
-		"hookEventName": native, "additionalContext": resp.Context}})
+	_ = enc.Encode(out)
 	return buf.Bytes()
 }
 

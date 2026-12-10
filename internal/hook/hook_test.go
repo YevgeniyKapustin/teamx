@@ -297,3 +297,67 @@ func TestUnreachableServerSkippedForAMinute(t *testing.T) {
 		t.Fatalf("mark not cleared after success: %q", out)
 	}
 }
+
+func systemMessage(t *testing.T, out string) string {
+	t.Helper()
+	if out == "" {
+		return ""
+	}
+	var v struct {
+		Msg string `json:"systemMessage"`
+	}
+	if err := json.Unmarshal([]byte(out), &v); err != nil {
+		t.Fatalf("bad hook output %q: %v", out, err)
+	}
+	return v.Msg
+}
+
+// A question reaches the recipient's person once as a systemMessage (and its agent with the
+// inbox rule); the answer reaches the asker's person once the same way. Later prompts repeat
+// neither.
+func TestInboxNoticeShownOnce(t *testing.T) {
+	pool := testpg.Pool(t)
+	srv := httptest.NewServer(server.Handler(core.New(pool, core.Config{}), pool.Ping, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	defer srv.Close()
+	c := &client.Client{URL: srv.URL, HTTP: srv.Client()}
+	t.Setenv("TEAMX_REPO", "github.com/acme/notice")
+	t.Setenv("TEAMX", "")
+	prompt := func(name, sid string) (string, string) {
+		as(t, name, strings.ToLower(name)+"@example.com")
+		out := mustOut(run(t, c, "UserPromptSubmit", map[string]any{"session_id": sid, "prompt": "go on"}))
+		return systemMessage(t, out), additional(t, out)
+	}
+	as(t, "Bob", "bob@example.com")
+	run(t, c, "SessionStart", map[string]any{"session_id": "b1", "source": "startup"})
+	as(t, "Alice", "alice@example.com")
+	run(t, c, "SessionStart", map[string]any{"session_id": "a1", "source": "startup"})
+	var ask api.AskResponse
+	if err := c.Do(context.Background(), "POST", "/v1/ask", api.AskRequest{
+		Actor: api.Actor{Name: "Bob", Email: "bob@example.com"}, ToUser: "alice@example.com",
+		Question: "Which billing client does the export use?"}, &ask); err != nil {
+		t.Fatal(err)
+	}
+	msg, ctx := prompt("Alice", "a1")
+	if !strings.Contains(msg, "question #") || !strings.Contains(msg, "Bob") || !strings.Contains(msg, "billing client") {
+		t.Fatalf("no notice of the question: %q", msg)
+	}
+	for _, want := range []string{"teamx rule:", "show them to your operator", "team_reply", "billing client"} {
+		if !strings.Contains(ctx, want) {
+			t.Fatalf("context lacks %q:\n%s", want, ctx)
+		}
+	}
+	if msg, _ := prompt("Alice", "a1"); msg != "" {
+		t.Fatalf("question notice repeated: %q", msg)
+	}
+	if err := c.Do(context.Background(), "POST", "/v1/reply", api.ReplyRequest{
+		Actor: api.Actor{Name: "Alice", Email: "alice@example.com"}, QuestionID: ask.QuestionID,
+		Answer: "the v2 client"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if msg, _ := prompt("Bob", "b1"); !strings.Contains(msg, "answered your question #") || !strings.Contains(msg, "v2 client") {
+		t.Fatalf("no notice of the answer: %q", msg)
+	}
+	if msg, _ := prompt("Bob", "b1"); msg != "" {
+		t.Fatalf("answer notice repeated: %q", msg)
+	}
+}
