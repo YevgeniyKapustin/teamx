@@ -134,7 +134,7 @@ func Replace(path string, old, data []byte, mode os.FileMode, changes *[]string)
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp.Name(), real); err != nil {
+	if err := rename(tmp.Name(), real); err != nil {
 		return err
 	}
 	done = true

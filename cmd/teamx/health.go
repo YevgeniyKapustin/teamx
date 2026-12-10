@@ -125,7 +125,7 @@ func diagnose(err error, target string, timeout time.Duration) (string, string) 
 		return fmt.Sprintf("DNS: cannot resolve host %q", host), join("check the host name", vpn)
 	case errors.Is(err, context.DeadlineExceeded) || isTimeout(err):
 		return fmt.Sprintf("timeout: no answer within %s", timeout), join("a firewall may drop the connection or the server is overloaded", vpn)
-	case errors.Is(err, syscall.ECONNREFUSED):
+	case errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, wsaeConnRefused):
 		if loopback(host) {
 			return "connection refused", "nothing listens there: start the server (`teamx serve` or docker compose up)"
 		}
@@ -133,6 +133,10 @@ func diagnose(err error, target string, timeout time.Duration) (string, string) 
 	}
 	return "connection failed: " + err.Error(), vpn
 }
+
+// wsaeConnRefused is WSAECONNREFUSED, the error Windows returns for a refused connection
+// (syscall.ECONNREFUSED there is an invented value no call returns); elsewhere no call returns it.
+const wsaeConnRefused = syscall.Errno(10061)
 
 func join(a, b string) string {
 	if b == "" {

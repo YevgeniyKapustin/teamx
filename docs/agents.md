@@ -28,9 +28,29 @@ hook: run `teamx install --agent <name>` again after upgrading (`teamx doctor` s
 | standup (`team_standup`) | yes | yes | yes |
 | private mode (`TEAMX_PRIVATE=1`, `private_repos`, `private_paths`) | yes: reads the team, sends nothing; writing tools refused | yes | yes |
 | verified live | yes (two-person session; edit hook by a live run of the hook binary) | no: tests on schema-shaped input | yes (two-person session; edit hook by tests) |
+| Windows (native, no WSL) | wired; not verified live: CI on `windows-latest` only (see [Windows](#windows)) | wired; not verified live | wired; not verified live |
 
 The terminal commands (`teamx now`, `ask`, `inbox`, `reply`, `remember`, `watch`, `standup`,
 `search`, `doctor`) need no agent and follow the same private mode.
+
+## Windows
+
+How each agent starts a hook command on Windows, and so how `teamx install` writes it:
+
+| | Claude Code | Codex | Hermes |
+|---|---|---|---|
+| config files | `%USERPROFILE%\.claude\settings.json`, `%USERPROFILE%\.claude.json` (`CLAUDE_CONFIG_DIR` wins) | `%USERPROFILE%\.codex\hooks.json`, `config.toml` (`CODEX_HOME` wins, canonicalized) | `%LOCALAPPDATA%\hermes\config.yaml`, `shell-hooks-allowlist.json` (`HERMES_HOME` wins; `hermes_constants.py`) |
+| how a hook command runs | shell form through Git Bash, or PowerShell when Git Bash is missing (hooks reference, `shell` field) | the session's shell (PowerShell, `cmd.exe` or Git Bash), else `%COMSPEC% /C` (`codex-rs/hooks/src/engine/command_runner.rs`, `core/src/session/mod.rs`) | no shell: `split_command_line` (shlex, `posix=False`, one layer of quotes stripped) then `Popen` (`agent/shell_hooks.py`, `hermes_cli/_subprocess_compat.py`) |
+| trust | none needed | `trusted_hash` over the command as written; the trust key holds the `hooks.json` path in Windows form | allowlist keyed by the exact command string |
+
+No quoting means the same in all of these, so the binary is written unquoted with forward
+slashes (`C:/Users/me/AppData/Local/Programs/teamx/teamx.exe hook --agent codex Stop`); a
+path with spaces or shell characters is replaced with its 8.3 short name, and without one
+`install` stops with an error rather than write a hook that cannot start. CI runs such a line
+through Git Bash, Windows PowerShell, PowerShell 7, `cmd.exe` and Hermes's splitter. Codex's
+`SessionEnd` delivery from the spool starts `teamx spool flush` detached from the console,
+the process group and (where the job allows it) the agent's job object. None of the three
+agents has been run live with teamx on Windows yet.
 
 ## Events
 

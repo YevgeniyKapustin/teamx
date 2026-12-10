@@ -62,7 +62,7 @@ func TestInstallPostToolCallMatcher(t *testing.T) {
 	}
 	c, _ := readCfg(t, filepath.Join(home, "config.yaml"))
 	h := c.Hooks["post_tool_call"]
-	if len(h) != 1 || h[0]["matcher"] != EditTools || h[0]["command"] != bin+" hook --agent hermes post_tool_call" {
+	if len(h) != 1 || h[0]["matcher"] != EditTools || h[0]["command"] != hookCommand(bin, "post_tool_call") {
 		t.Fatalf("%+v", h)
 	}
 	found := false

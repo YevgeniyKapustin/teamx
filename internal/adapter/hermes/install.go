@@ -12,6 +12,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/enyonee/teamx/internal/adapter"
+	"github.com/enyonee/teamx/internal/cmdline"
 	"github.com/enyonee/teamx/internal/jsonfile"
 )
 
@@ -34,18 +35,21 @@ const (
 	createdSuffix = ".teamx-created"
 )
 
-func shellQuote(s string) string {
-	if s != "" && strings.IndexFunc(s, func(r rune) bool {
-		return !(r == '/' || r == '.' || r == '-' || r == '_' || r == '+' || r == ':' ||
-			(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'))
-	}) < 0 {
-		return s
+// HookCommand is the command line written for a native event (see package cmdline for how
+// the binary path is rendered on each system).
+func HookCommand(binary, event string) (string, error) {
+	exe, err := cmdline.Executable(binary)
+	if err != nil {
+		return "", err
 	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return exe + hookMark + event, nil
 }
 
-// HookCommand is the command written for a native event.
-func HookCommand(binary, event string) string { return shellQuote(binary) + hookMark + event }
+// hookCommand is HookCommand for a binary path Install has already checked.
+func hookCommand(binary, event string) string {
+	c, _ := HookCommand(binary, event)
+	return c
+}
 
 func paths(o adapter.InstallOptions) (config, allow string, err error) {
 	if o.Scope != "" && o.Scope != "user" {
@@ -241,6 +245,9 @@ func (Adapter) Install(o adapter.InstallOptions) ([]string, error) {
 	if !filepath.IsAbs(o.Binary) {
 		return nil, fmt.Errorf("binary path must be absolute: %q", o.Binary)
 	}
+	if _, err := cmdline.Executable(o.Binary); err != nil {
+		return nil, err
+	}
 	cfgPath, allowPath, err := paths(o)
 	if err != nil {
 		return nil, err
@@ -272,7 +279,7 @@ func (Adapter) Install(o adapter.InstallOptions) ([]string, error) {
 			seq = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
 			set(hooks, e.Name, seq)
 		}
-		entry := mapping(scalar("command"), scalar(HookCommand(o.Binary, e.Name)), scalar("timeout"), intNode(e.Timeout))
+		entry := mapping(scalar("command"), scalar(hookCommand(o.Binary, e.Name)), scalar("timeout"), intNode(e.Timeout))
 		if e.Matcher != "" {
 			entry.Content = append(entry.Content, scalar("matcher"), scalar(e.Matcher))
 		}
@@ -308,7 +315,7 @@ func (Adapter) Install(o adapter.InstallOptions) ([]string, error) {
 			m := e.(map[string]any)
 			ev, _ := m["event"].(string)
 			cmd, _ := m["command"].(string)
-			if cmd != HookCommand(o.Binary, ev) || have[ev] || m["script_mtime_at_approval"] != mtime {
+			if cmd != hookCommand(o.Binary, ev) || have[ev] || m["script_mtime_at_approval"] != mtime {
 				continue // a stale binary path or build, or a duplicate: approved anew below
 			}
 			have[ev] = true
@@ -317,7 +324,7 @@ func (Adapter) Install(o adapter.InstallOptions) ([]string, error) {
 	}
 	for _, e := range hookEvents {
 		if !have[e.Name] {
-			keep = append(keep, map[string]any{"event": e.Name, "command": HookCommand(o.Binary, e.Name),
+			keep = append(keep, map[string]any{"event": e.Name, "command": hookCommand(o.Binary, e.Name),
 				"approved_at": isoUTC(time.Now()), "script_mtime_at_approval": mtime})
 		}
 	}

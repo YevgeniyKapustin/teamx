@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -294,7 +295,7 @@ func splitTouches(evs []*api.Event) []*api.Event {
 			if strings.TrimSpace(p) == "" {
 				continue
 			}
-			if strings.HasPrefix(p, "~/") {
+			if strings.HasPrefix(p, "~/") || (runtime.GOOS == "windows" && strings.HasPrefix(p, `~\`)) {
 				if home, err := os.UserHomeDir(); err == nil {
 					p = filepath.Join(home, p[2:])
 				}

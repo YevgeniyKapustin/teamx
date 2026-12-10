@@ -20,7 +20,7 @@ func TestSaveKeepsSymlink(t *testing.T) {
 	}
 	link := filepath.Join(dir, "settings.json")
 	if err := os.Symlink(real, link); err != nil {
-		t.Fatal(err)
+		t.Skipf("cannot create a symbolic link here (Windows needs developer mode or admin): %v", err)
 	}
 	f, err := Load(link)
 	if err != nil {

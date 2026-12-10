@@ -51,16 +51,16 @@ func TestInstallPostToolUseMatcher(t *testing.T) {
 	noClaudeCLI(t)
 	dir := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", dir)
-	if _, err := (Adapter{}).Install(adapter.InstallOptions{Scope: "user", Binary: "/opt/teamx"}); err != nil {
+	if _, err := (Adapter{}).Install(adapter.InstallOptions{Scope: "user", Binary: absBin("/opt/teamx")}); err != nil {
 		t.Fatal(err)
 	}
 	s := readJSON(t, filepath.Join(dir, "settings.json"))
 	groups := s["hooks"].(map[string]any)["PostToolUse"].([]any)
 	g := groups[0].(map[string]any)
-	if len(groups) != 1 || g["matcher"] != EditTools || g["hooks"].([]any)[0].(map[string]any)["command"] != "/opt/teamx hook --agent claude PostToolUse" {
+	if len(groups) != 1 || g["matcher"] != EditTools || g["hooks"].([]any)[0].(map[string]any)["command"] != hookCommand(absBin("/opt/teamx"), "PostToolUse") {
 		t.Fatalf("%+v", groups)
 	}
-	if _, err := (Adapter{}).Uninstall(adapter.InstallOptions{Scope: "user", Binary: "/opt/teamx"}); err != nil {
+	if _, err := (Adapter{}).Uninstall(adapter.InstallOptions{Scope: "user", Binary: absBin("/opt/teamx")}); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, "settings.json"))

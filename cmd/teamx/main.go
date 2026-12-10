@@ -78,7 +78,8 @@ Environment:
   TEAMX_URL           server URL for hooks and MCP (default: config file, else ` + client.DefaultURL + `)
   TEAMX_DATABASE_URL  Postgres URL for serve
   TEAMX_ADDR          listen address for serve (default 127.0.0.1:8765)
-  TEAMX_SPOOL         local outbox of deferred hook events (default ~/.local/state/teamx/spool)
+  TEAMX_SPOOL         local outbox of deferred hook events (default ~/.local/state/teamx/spool,
+                      on Windows %LOCALAPPDATA%\teamx\spool)
   TEAMX=off           disable hooks
   TEAMX_PRIVATE=1     private session: reads the team's context, shares nothing (see README)
 `

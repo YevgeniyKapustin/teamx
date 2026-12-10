@@ -108,12 +108,13 @@ yours to supply, nothing is hardcoded:
 curl -fsSL https://raw.githubusercontent.com/enyonee/teamx/main/install.sh | TEAMX_URL=https://your-teamx-server sh
 ```
 
-It downloads the latest release for your OS/arch (linux or darwin, amd64 or arm64), verifies
+It downloads the latest release for your OS/arch (linux or darwin, amd64 or arm64; Windows:
+see below), verifies
 its sha256 against `checksums.txt`, then runs `teamx install --agent <a> --url "$TEAMX_URL"`
 for every agent found on `PATH` (`claude`, `codex`, `hermes`). Variables: `TEAMX_VERSION`
 (e.g. `v0.1.0`, default latest), `TEAMX_BIN_DIR` (default `~/.local/bin`).
 
-Manual: download `teamx_<version>_<os>_<arch>.tar.gz` and `checksums.txt` from
+Manual: download `teamx_<version>_<os>_<arch>.tar.gz` (`.zip` for Windows) and `checksums.txt` from
 [Releases](https://github.com/enyonee/teamx/releases), check with `sha256sum -c --ignore-missing checksums.txt`,
 put `teamx` on your `PATH`, run `teamx install --agent claude --url https://your-teamx-server`.
 Fallback with a Go toolchain: `go install github.com/enyonee/teamx/cmd/teamx@latest`
@@ -121,6 +122,40 @@ Fallback with a Go toolchain: `go install github.com/enyonee/teamx/cmd/teamx@lat
 
 Uninstall: `teamx uninstall --agent claude` (and `codex`, `hermes`), then delete the binary
 (`rm ~/.local/bin/teamx`) and, if you want, the client config (see `TEAMX_CONFIG`).
+
+### Windows
+
+PowerShell 5.1 or 7, no administrator rights:
+
+```powershell
+$env:TEAMX_URL='https://your-teamx-server'; irm https://raw.githubusercontent.com/enyonee/teamx/main/install.ps1 | iex
+```
+
+`install.ps1` picks `teamx_<version>_windows_<amd64|arm64>.zip`, verifies its sha256 against
+`checksums.txt` (`Get-FileHash`), puts `teamx.exe` into `%LOCALAPPDATA%\Programs\teamx`
+(`$env:TEAMX_BIN_DIR` to change it) and adds that directory to the user `PATH` (new terminals
+see it), then runs `teamx install --agent <a> --url $env:TEAMX_URL` for every agent found on
+`PATH`. `$env:TEAMX_VERSION` pins a release. An older `teamx.exe` that an open agent still runs
+as its MCP server is renamed aside, not overwritten; restart the agents after an upgrade.
+
+On Windows the client keeps its config in `%APPDATA%\teamx\config.json` and its spool in
+`%LOCALAPPDATA%\teamx\spool` (the `XDG_*` variables still win when set). Agent homes are
+the ones the agents use: `%USERPROFILE%\.claude`, `%USERPROFILE%\.codex`,
+`%LOCALAPPDATA%\hermes`. The hook command lines name `teamx.exe` with forward slashes and no
+quotes, which Git Bash, PowerShell and `cmd.exe` (whichever the agent uses) and Hermes all
+read the same way; a path with spaces is written in its 8.3 short form, and where the volume
+keeps no short names `install` refuses with a hint to choose `TEAMX_BIN_DIR` without spaces.
+
+What is checked and what is not: CI on `windows-latest` runs `go vet`, the test suite (the
+Postgres tests skip themselves), `install.ps1` against a local build and the written hook
+command lines through Git Bash, Windows PowerShell, PowerShell 7, `cmd.exe` and a copy of
+Hermes's command splitter. **No agent has been run live on a Windows machine yet**: Claude
+Code, Codex and Hermes on Windows are supported by their documentation and sources, not by a
+live session. The server runs on Linux (docker compose) and needs no change for Windows
+clients.
+
+WSL is the alternative: inside WSL use `install.sh` as on Linux; an agent then has to run
+inside WSL too, since hooks written by a WSL `teamx` name a Linux binary.
 
 ## Quick start
 
@@ -161,9 +196,9 @@ after failing to reach the server they skip it for a minute, so only one hook wa
 | `TEAMX_URL` | server URL for hooks and MCP (default: config file written by `install`, else `http://127.0.0.1:8765`) |
 | `TEAMX=off` | disable the hooks |
 | `TEAMX_USER_NAME`, `TEAMX_USER_EMAIL`, `TEAMX_HOST`, `TEAMX_REPO`, `TEAMX_TASK` | identity overrides |
-| `TEAMX_CONFIG` | path of the client config file (`url`, `private_repos`, `private_paths`) |
+| `TEAMX_CONFIG` | path of the client config file (`url`, `private_repos`, `private_paths`; default `~/.config/teamx/config.json`, on Windows `%APPDATA%\teamx\config.json`) |
 | `TEAMX_PRIVATE=1` | private session: reads the team's context, publishes nothing (see Private mode) |
-| `TEAMX_SPOOL` | local outbox of deferred hook events (default `~/.local/state/teamx/spool`) |
+| `TEAMX_SPOOL` | local outbox of deferred hook events (default `~/.local/state/teamx/spool`, on Windows `%LOCALAPPDATA%\teamx\spool`) |
 | `TEAMX_LOG` | append one JSON line per hook run (agent, event, duration, ok) to this file |
 
 Docker compose reads `POSTGRES_PASSWORD`, `TEAMX_BIND` and `TEAMX_PORT` from `.env`.
@@ -229,7 +264,9 @@ unchanged. Turn it on for a shell or session with `TEAMX_PRIVATE=1`, or in the c
 included). `private_paths` takes directories: the directory and everything below it, `~`
 allowed; a leading `=` means that directory only, so `"=~"` makes sessions started in the home
 directory itself private (for example when it is not a git repository) without touching the
-projects under it. By default nothing is private, a home directory included.
+projects under it. By default nothing is private, a home directory included. On Windows a
+path matches whatever its letter case and separators (`C:\Users\me\notes` and
+`c:/users/me/notes` are the same; in the JSON config a backslash is written `\\`).
 
 ### Search
 

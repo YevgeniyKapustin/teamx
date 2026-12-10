@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -68,13 +69,14 @@ trusted_hash = "sha256:aaa"
 
 func setup(t *testing.T) (home, hooksPath, configPath string) {
 	t.Helper()
-	home = t.TempDir()
-	t.Setenv("CODEX_HOME", home)
+	t.Setenv("CODEX_HOME", t.TempDir())
+	home = codexHome() // canonical, as Codex builds its trust keys from it
 	hooksPath, configPath = filepath.Join(home, "hooks.json"), filepath.Join(home, "config.toml")
 	if err := os.WriteFile(hooksPath, []byte(foreignHooks), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg := strings.ReplaceAll(foreignConfig, "HOOKS", hooksPath)
+	key := tomlKey(hooksPath) // the path inside a TOML basic string (Windows backslashes escaped)
+	cfg := strings.ReplaceAll(foreignConfig, "HOOKS", key[1:len(key)-1])
 	if err := os.WriteFile(configPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +128,7 @@ func readConfig(t *testing.T, p string) (configDoc, string) {
 
 func TestInstallUninstall(t *testing.T) {
 	home, hooksPath, configPath := setup(t)
-	bin := "/opt/teamx/bin/teamx"
+	bin := absBin("/opt/teamx/bin/teamx")
 	o := adapter.InstallOptions{Binary: bin}
 	a := Adapter{}
 	if _, err := a.Install(adapter.InstallOptions{Binary: bin, Scope: "project"}); err == nil {
@@ -143,7 +145,7 @@ func TestInstallUninstall(t *testing.T) {
 		t.Fatalf("foreign PreToolUse changed: %+v", h.Hooks["PreToolUse"])
 	}
 	ss := h.Hooks["SessionStart"]
-	if len(ss) != 2 || ss[0].Hooks[0]["command"] != "other-start" || ss[1].Hooks[0]["command"] != bin+" hook --agent codex SessionStart" {
+	if len(ss) != 2 || ss[0].Hooks[0]["command"] != "other-start" || ss[1].Hooks[0]["command"] != hookCommand(bin, "SessionStart") {
 		t.Fatalf("SessionStart: %+v", ss)
 	}
 	c, text := readConfig(t, configPath)
@@ -249,8 +251,8 @@ func TestInstallFreshAndConflicts(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)
 	a := Adapter{}
-	o := adapter.InstallOptions{Binary: "/b/teamx"}
-	if ch, err := a.Install(adapter.InstallOptions{Binary: "/b/teamx", DryRun: true}); err != nil || len(ch) != 2 {
+	o := adapter.InstallOptions{Binary: absBin("/b/teamx")}
+	if ch, err := a.Install(adapter.InstallOptions{Binary: absBin("/b/teamx"), DryRun: true}); err != nil || len(ch) != 2 {
 		t.Fatalf("dry run: %v %v", ch, err)
 	}
 	if _, err := os.Stat(filepath.Join(home, "hooks.json")); !os.IsNotExist(err) {
@@ -311,9 +313,9 @@ func TestInstallKeepsSymlinkedConfig(t *testing.T) {
 	}
 	link := filepath.Join(home, "config.toml")
 	if err := os.Symlink(real, link); err != nil {
-		t.Fatal(err)
+		t.Skipf("cannot create a symbolic link here (Windows needs developer mode or admin): %v", err)
 	}
-	o := adapter.InstallOptions{Binary: "/b/teamx"}
+	o := adapter.InstallOptions{Binary: absBin("/b/teamx")}
 	for i, step := range []func(adapter.InstallOptions) ([]string, error){Adapter{}.Install, Adapter{}.Uninstall} {
 		if _, err := step(o); err != nil {
 			t.Fatal(err)
@@ -333,7 +335,7 @@ func TestInstallKeepsSymlinkedConfig(t *testing.T) {
 func TestBrokenBlockRefused(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)
-	o := adapter.InstallOptions{Binary: "/b/teamx"}
+	o := adapter.InstallOptions{Binary: absBin("/b/teamx")}
 	if _, err := (Adapter{}).Install(o); err != nil {
 		t.Fatal(err)
 	}
@@ -355,4 +357,12 @@ func TestBrokenBlockRefused(t *testing.T) {
 			t.Fatalf("%s changed files:\n%s", name, after)
 		}
 	}
+}
+
+// absBin makes a Unix-style test path absolute on Windows too (C:\opt\teamx).
+func absBin(p string) string {
+	if runtime.GOOS == "windows" {
+		return "C:" + filepath.FromSlash(p)
+	}
+	return p
 }

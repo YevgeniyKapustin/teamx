@@ -19,7 +19,8 @@ func doctorEnv(t *testing.T) (home, bin string) {
 	t.Helper()
 	home = t.TempDir()
 	t.Setenv("HOME", home)
-	for _, k := range []string{"XDG_CONFIG_HOME", "XDG_STATE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERMES_HOME",
+	t.Setenv("USERPROFILE", home) // the home directory on Windows
+	for _, k := range []string{"APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERMES_HOME",
 		"TEAMX_URL", "TEAMX_CONFIG", "TEAMX", "TEAMX_REPO", "TEAMX_TASK", "TEAMX_PRIVATE"} {
 		t.Setenv(k, "")
 	}
@@ -224,6 +225,7 @@ func TestDoctorIdentity(t *testing.T) {
 	mustHave(t, out, "warn  identity", "no e-mail")
 	t.Setenv("TEAMX_USER_NAME", "")
 	t.Setenv("USER", "")
+	t.Setenv("USERNAME", "") // Windows
 	out, code := doctor(t)
 	if code != 1 {
 		t.Fatalf("exit %d:\n%s", code, out)

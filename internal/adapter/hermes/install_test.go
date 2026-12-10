@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -90,7 +91,7 @@ func TestInstallUninstall(t *testing.T) {
 		t.Fatalf("pre_tool_call: %+v", c.Hooks["pre_tool_call"])
 	}
 	pre := c.Hooks["pre_llm_call"]
-	if len(pre) != 2 || pre[0]["command"] != "other-context" || pre[1]["command"] != bin+" hook --agent hermes pre_llm_call" || pre[1]["timeout"] != 10 {
+	if len(pre) != 2 || pre[0]["command"] != "other-context" || pre[1]["command"] != hookCommand(bin, "pre_llm_call") || pre[1]["timeout"] != 10 {
 		t.Fatalf("pre_llm_call: %+v", pre)
 	}
 	for _, e := range hookEvents {
@@ -106,7 +107,7 @@ func TestInstallUninstall(t *testing.T) {
 		t.Fatalf("allowlist: %+v", ap)
 	}
 	for _, e := range ap[1:] {
-		if !strings.HasPrefix(e["command"].(string), bin+" hook --agent hermes ") || e["script_mtime_at_approval"] == nil ||
+		if !strings.HasPrefix(e["command"].(string), hookCommand(bin, "")) || e["script_mtime_at_approval"] == nil ||
 			!strings.HasSuffix(e["approved_at"].(string), "Z") || !strings.HasSuffix(e["command"].(string), e["event"].(string)) {
 			t.Fatalf("approval: %+v", e)
 		}
@@ -138,12 +139,12 @@ func TestInstallUninstall(t *testing.T) {
 	}
 
 	// the binary moved: commands and approvals follow, no duplicates
-	bin2 := "/opt/teamx"
+	bin2 := absBin("/opt/teamx")
 	if _, err := a.Install(adapter.InstallOptions{Binary: bin2}); err != nil {
 		t.Fatal(err)
 	}
 	c, _ = readCfg(t, cfgPath)
-	if len(c.Hooks["pre_llm_call"]) != 2 || c.Hooks["pre_llm_call"][1]["command"] != bin2+" hook --agent hermes pre_llm_call" {
+	if len(c.Hooks["pre_llm_call"]) != 2 || c.Hooks["pre_llm_call"][1]["command"] != hookCommand(bin2, "pre_llm_call") {
 		t.Fatalf("moved binary: %+v", c.Hooks["pre_llm_call"])
 	}
 	if ap := readAllow(t, allowPath); len(ap) != 1+len(hookEvents) {
@@ -184,8 +185,8 @@ func TestInstallFreshAndConflicts(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HERMES_HOME", home)
 	a := Adapter{}
-	o := adapter.InstallOptions{Binary: "/b/teamx"}
-	if ch, err := a.Install(adapter.InstallOptions{Binary: "/b/teamx", DryRun: true}); err != nil || len(ch) < 2 {
+	o := adapter.InstallOptions{Binary: absBin("/b/teamx")}
+	if ch, err := a.Install(adapter.InstallOptions{Binary: absBin("/b/teamx"), DryRun: true}); err != nil || len(ch) < 2 {
 		t.Fatalf("dry run: %v %v", ch, err)
 	}
 	if _, err := os.Stat(filepath.Join(home, "config.yaml")); !os.IsNotExist(err) {
@@ -224,9 +225,9 @@ func TestInstallKeepsSymlinkedConfig(t *testing.T) {
 	}
 	link := filepath.Join(home, "config.yaml")
 	if err := os.Symlink(real, link); err != nil {
-		t.Fatal(err)
+		t.Skipf("cannot create a symbolic link here (Windows needs developer mode or admin): %v", err)
 	}
-	o := adapter.InstallOptions{Binary: "/b/teamx"}
+	o := adapter.InstallOptions{Binary: absBin("/b/teamx")}
 	for i, step := range []func(adapter.InstallOptions) ([]string, error){Adapter{}.Install, Adapter{}.Uninstall} {
 		if _, err := step(o); err != nil {
 			t.Fatal(err)
@@ -244,7 +245,7 @@ func TestInstallKeepsSymlinkedConfig(t *testing.T) {
 // The allowlist install created is removed again once nothing but our approvals was in it;
 // one that existed before is kept, even when it ends up empty.
 func TestUninstallRemovesCreatedAllowlist(t *testing.T) {
-	o := adapter.InstallOptions{Binary: "/b/teamx"}
+	o := adapter.InstallOptions{Binary: absBin("/b/teamx")}
 	for _, pre := range []string{"", `{"approvals": []}`} {
 		home := t.TempDir()
 		t.Setenv("HERMES_HOME", home)
@@ -267,4 +268,12 @@ func TestUninstallRemovesCreatedAllowlist(t *testing.T) {
 			t.Errorf("markers left: %v", left)
 		}
 	}
+}
+
+// absBin makes a Unix-style test path absolute on Windows too (C:\opt\teamx).
+func absBin(p string) string {
+	if runtime.GOOS == "windows" {
+		return "C:" + filepath.FromSlash(p)
+	}
+	return p
 }

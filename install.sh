@@ -33,6 +33,7 @@ fi
 case "$(uname -s)" in
   Linux) os=linux ;;
   Darwin) os=darwin ;;
+  MINGW* | MSYS* | CYGWIN*) die "on Windows use PowerShell: \$env:TEAMX_URL='$TEAMX_URL'; irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex" ;;
   *) die "unsupported OS: $(uname -s) (linux and darwin only)" ;;
 esac
 case "$(uname -m)" in

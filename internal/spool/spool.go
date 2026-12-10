@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -25,17 +24,13 @@ import (
 // MaxAge is how long an undeliverable event is kept before it is dropped.
 const MaxAge = 7 * 24 * time.Hour
 
-// Dir is TEAMX_SPOOL, else $XDG_STATE_HOME/teamx/spool, else ~/.local/state/teamx/spool.
+// Dir is TEAMX_SPOOL, else $XDG_STATE_HOME/teamx/spool, else ~/.local/state/teamx/spool (on
+// Windows %LOCALAPPDATA%\teamx\spool).
 func Dir() string {
 	if d := os.Getenv("TEAMX_SPOOL"); d != "" {
 		return d
 	}
-	base := os.Getenv("XDG_STATE_HOME")
-	if base == "" {
-		home, _ := os.UserHomeDir()
-		base = filepath.Join(home, ".local", "state")
-	}
-	return filepath.Join(base, "teamx", "spool")
+	return filepath.Join(client.BaseDir("XDG_STATE_HOME", filepath.Join(".local", "state"), "LOCALAPPDATA", "Local"), "teamx", "spool")
 }
 
 // Put writes one event to the spool directory atomically.
@@ -163,16 +158,16 @@ func Flush(ctx context.Context, dir string, c *client.Client) (Result, error) {
 	return r, nil
 }
 
-// StartFlusher starts `<binary> spool flush` detached from the hook's process group, with no
-// stdio, so the agent neither waits for it nor kills it with the hook. Tests replace it.
+// StartFlusher starts `<binary> spool flush` detached from the hook's process group (on Windows
+// also from its console and job object), with no stdio, so the agent neither waits for it nor
+// kills it with the hook. Tests replace it.
 var StartFlusher = func() error {
 	bin, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(bin, "spool", "flush")
-	detach(cmd)
-	if err := cmd.Start(); err != nil {
+	cmd, err := startDetached(bin, "spool", "flush")
+	if err != nil {
 		return err
 	}
 	return cmd.Process.Release()

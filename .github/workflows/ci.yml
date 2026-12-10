@@ -36,6 +36,97 @@ jobs:
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      - name: Cross-build and vet for Windows and macOS
+        run: |
+          for os in windows darwin; do
+            for arch in amd64 arm64; do
+              GOOS=$os GOARCH=$arch go vet ./...
+              GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -o /dev/null ./cmd/teamx
+            done
+          done
+
+  windows:
+    # the client on Windows: hooks, installers, paths, the spool; tests that need Postgres skip
+    # themselves without TEAMX_TEST_DATABASE_URL
+    runs-on: windows-latest
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - name: install.ps1 parses and passes PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors | Format-List; exit 1 }
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.22.0 -Force -Scope CurrentUser
+          $issues = Invoke-ScriptAnalyzer -Path install.ps1 -Severity Warning,Error,Information
+          if ($issues) { $issues | Format-Table -AutoSize; exit 1 }
+      - name: install.ps1 installs a local build into a temporary directory
+        shell: pwsh
+        run: |
+          $ver = 'v0.0.0-ci'
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          New-Item -ItemType Directory -Force $dist, $stage | Out-Null
+          go build -ldflags "-X main.version=$ver" -o "$stage\teamx.exe" ./cmd/teamx
+          if ($LASTEXITCODE) { exit 1 }
+          $zip = "teamx_${ver}_windows_amd64.zip"
+          Compress-Archive -Path "$stage\teamx.exe" -DestinationPath "$dist\$zip"
+          $hash = (Get-FileHash -Algorithm SHA256 "$dist\$zip").Hash.ToLower()
+          Set-Content -Path "$dist\checksums.txt" -Value "$hash  $zip"
+          $env:TEAMX_URL = 'http://127.0.0.1:1'
+          $env:TEAMX_VERSION = $ver
+          $env:TEAMX_DOWNLOAD_BASE = $dist
+          $env:TEAMX_BIN_DIR = Join-Path $env:RUNNER_TEMP 'teamx bin' # a space: the 8.3 name goes into hooks
+          ./install.ps1
+          $userPath = (Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          if ($userPath -notlike "*$env:TEAMX_BIN_DIR*") { Write-Error "not on the user PATH: $userPath"; exit 1 }
+          $out = & "$env:TEAMX_BIN_DIR\teamx.exe" version
+          if ($out -notmatch [regex]::Escape($ver)) { Write-Error "unexpected version: $out"; exit 1 }
+      - name: hook command lines start teamx.exe in Git Bash, PowerShell, cmd.exe and Hermes's splitter
+        shell: pwsh
+        run: |
+          $exe = Join-Path (Join-Path $env:RUNNER_TEMP 'teamx bin') 'teamx.exe'
+          $cfg = Join-Path $env:RUNNER_TEMP 'agents'
+          $env:CLAUDE_CONFIG_DIR = "$cfg\claude"; $env:CODEX_HOME = "$cfg\codex"; $env:HERMES_HOME = "$cfg\hermes"
+          New-Item -ItemType Directory -Force $env:CLAUDE_CONFIG_DIR, $env:CODEX_HOME, $env:HERMES_HOME | Out-Null
+          $path = $env:PATH
+          $env:PATH = "$env:SystemRoot\System32" # no claude CLI: install edits the files itself
+          foreach ($a in 'claude', 'codex', 'hermes') { & $exe install --agent $a; if ($LASTEXITCODE) { exit 1 } }
+          $env:PATH = $path
+          $claude = (Get-Content -Raw "$env:CLAUDE_CONFIG_DIR\settings.json" | ConvertFrom-Json).hooks.SessionStart[0].hooks[0].command
+          $codex = (Get-Content -Raw "$env:CODEX_HOME\hooks.json" | ConvertFrom-Json).hooks.SessionStart[0].hooks[0].command
+          $hermes = (Select-String -Path "$env:HERMES_HOME\config.yaml" -Pattern 'command: (.+ hook --agent hermes pre_llm_call)').Matches[0].Groups[1].Value
+          "claude: $claude"; "codex: $codex"; "hermes: $hermes"
+          $word = $claude -replace ' hook --agent claude SessionStart$', ''
+          if ($word -match ' ' -or $codex -ne "$word hook --agent codex SessionStart" -or $hermes.Trim('"', "'") -ne "$word hook --agent hermes pre_llm_call") {
+            Write-Error 'hook command lines differ or contain a space'; exit 1
+          }
+          $line = "$word version"
+          # Hermes (hermes_cli/_subprocess_compat.py split_command_line): shlex posix=False, one
+          # layer of matching quotes stripped per token, spawned without a shell
+          $splitter = Join-Path $env:RUNNER_TEMP 'split.py'
+          Set-Content -Path $splitter -Value @'
+          import shlex, subprocess, sys
+          argv = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "'\"" else t
+                  for t in shlex.split(sys.argv[1], posix=False)]
+          sys.exit(subprocess.run(argv).returncode)
+          '@
+          $outs = @{
+            'git bash'   = & "$env:ProgramFiles\Git\bin\bash.exe" -c $line
+            'powershell' = & powershell.exe -NoProfile -Command $line
+            'pwsh'       = & pwsh -NoProfile -Command $line
+            'cmd'        = & cmd.exe /d /c $line
+            'hermes'     = & python $splitter $line
+          }
+          $bad = 0
+          foreach ($k in $outs.Keys) { "${k}: $($outs[$k])"; if ("$($outs[$k])" -notmatch 'v0\.0\.0-ci') { $bad++ } }
+          if ($bad) { Write-Error "$bad shell(s) could not start teamx.exe from the hook command line"; exit 1 }
 
   docker:
     runs-on: ubuntu-latest

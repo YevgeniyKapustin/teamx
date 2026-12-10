@@ -91,7 +91,7 @@ func TestDir(t *testing.T) {
 	}
 	t.Setenv("TEAMX_SPOOL", "")
 	t.Setenv("XDG_STATE_HOME", "/state")
-	if Dir() != "/state/teamx/spool" {
+	if Dir() != filepath.Join("/state", "teamx", "spool") {
 		t.Fatal(Dir())
 	}
 }

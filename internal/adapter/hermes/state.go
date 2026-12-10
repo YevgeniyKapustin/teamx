@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // pure-Go SQLite driver, read-only use
@@ -22,13 +23,23 @@ func openState() *state {
 	if _, err := os.Stat(p); err != nil {
 		return &state{}
 	}
-	u := url.URL{Scheme: "file", Path: p, RawQuery: "mode=ro&_pragma=busy_timeout(2000)&_pragma=query_only(1)"}
+	u := url.URL{Scheme: "file", Path: uriPath(p), RawQuery: "mode=ro&_pragma=busy_timeout(2000)&_pragma=query_only(1)"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return &state{}
 	}
 	db.SetMaxOpenConns(1)
 	return &state{db: db}
+}
+
+// uriPath is the path part of an SQLite file: URI: "/" separators and a leading "/" (on
+// Windows C:\x\state.db becomes /C:/x/state.db, as SQLite expects).
+func uriPath(p string) string {
+	p = filepath.ToSlash(p)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return p
 }
 
 func (s *state) close() {

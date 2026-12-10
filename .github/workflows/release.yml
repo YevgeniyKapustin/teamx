@@ -22,17 +22,24 @@ jobs:
           set -eu
           ver="${GITHUB_REF_NAME}"
           mkdir -p dist
-          for os in linux darwin; do
+          for os in linux darwin windows; do
             for arch in amd64 arm64; do
               d="$(mktemp -d)"
+              exe=teamx
+              [ "$os" = windows ] && exe=teamx.exe
               GOOS="$os" GOARCH="$arch" go build -trimpath \
                 -ldflags "-s -w -X main.version=${ver} -X github.com/enyonee/teamx/internal/mcp.Version=${ver}" \
-                -o "$d/teamx" ./cmd/teamx
+                -o "$d/$exe" ./cmd/teamx
               cp LICENSE README.md "$d/"
-              tar -C "$d" -czf "dist/teamx_${ver}_${os}_${arch}.tar.gz" teamx LICENSE README.md
+              if [ "$os" = windows ]; then
+                (cd "$d" && zip -q -X "$OLDPWD/dist/teamx_${ver}_${os}_${arch}.zip" "$exe" LICENSE README.md)
+              else
+                tar -C "$d" -czf "dist/teamx_${ver}_${os}_${arch}.tar.gz" "$exe" LICENSE README.md
+              fi
             done
           done
-          (cd dist && sha256sum ./*.tar.gz | sed 's# \./# #' > checksums.txt && cat checksums.txt)
+          (cd dist && sha256sum ./*.tar.gz ./*.zip | sed 's# \./# #' > checksums.txt && cat checksums.txt)
+          test "$(wc -l < dist/checksums.txt)" -eq 6
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}

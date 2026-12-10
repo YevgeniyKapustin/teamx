@@ -14,6 +14,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/enyonee/teamx/internal/adapter"
+	"github.com/enyonee/teamx/internal/cmdline"
 	"github.com/enyonee/teamx/internal/jsonfile"
 )
 
@@ -49,18 +50,21 @@ var matcherEvents = map[string]bool{"PreToolUse": true, "PermissionRequest": tru
 	"SessionStart": true, "SessionEnd": true, "SubagentStart": true, "SubagentStop": true,
 	"PreCompact": true, "PostCompact": true}
 
-func shellQuote(s string) string {
-	if s != "" && strings.IndexFunc(s, func(r rune) bool {
-		return !(r == '/' || r == '.' || r == '-' || r == '_' || r == '+' || r == ':' ||
-			(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'))
-	}) < 0 {
-		return s
+// HookCommand is the command line written for a native event (see package cmdline for how
+// the binary path is rendered on each system).
+func HookCommand(binary, event string) (string, error) {
+	exe, err := cmdline.Executable(binary)
+	if err != nil {
+		return "", err
 	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return exe + hookMark + event, nil
 }
 
-// HookCommand is the shell command written for a native event.
-func HookCommand(binary, event string) string { return shellQuote(binary) + hookMark + event }
+// hookCommand is HookCommand for a binary path Install has already checked.
+func hookCommand(binary, event string) string {
+	c, _ := HookCommand(binary, event)
+	return c
+}
 
 // TrustHash reproduces Codex's trusted_hash of one command hook: SHA-256 over the compact JSON,
 // keys sorted, of {"event_name": <snake_case event>, "matcher": <only when set and the event
@@ -345,6 +349,9 @@ func (Adapter) Install(o adapter.InstallOptions) ([]string, error) {
 	if !filepath.IsAbs(o.Binary) {
 		return nil, fmt.Errorf("binary path must be absolute: %q", o.Binary)
 	}
+	if _, err := cmdline.Executable(o.Binary); err != nil {
+		return nil, err
+	}
 	hooksPath, configPath, err := paths(o)
 	if err != nil {
 		return nil, err
@@ -382,7 +389,7 @@ func (Adapter) Install(o adapter.InstallOptions) ([]string, error) {
 	var state []string
 	for _, ev := range events {
 		groups, _ := hooks[ev].([]any)
-		h := map[string]any{"type": "command", "command": HookCommand(o.Binary, ev), "timeout": hookTimeouts[ev]}
+		h := map[string]any{"type": "command", "command": hookCommand(o.Binary, ev), "timeout": hookTimeouts[ev]}
 		key := stateKey(hooksPath, ev, len(groups), 0)
 		stale[stateHeader(key)] = true
 		state = append(state, stateHeader(key)+"\ntrusted_hash = "+strconv.Quote(TrustHash(ev, matchers[ev], h))+"\n")

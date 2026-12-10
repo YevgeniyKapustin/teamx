@@ -25,11 +25,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/enyonee/teamx/internal/adapter"
 	"github.com/enyonee/teamx/internal/api"
+	"github.com/enyonee/teamx/internal/client"
 	"github.com/enyonee/teamx/internal/redact"
 )
 
@@ -267,10 +269,14 @@ func cut(s string) string {
 	return string(r)
 }
 
-// hermesHome is HERMES_HOME (set by Hermes for hooks and profiles), else ~/.hermes.
+// hermesHome is HERMES_HOME (set by Hermes for hooks and profiles), else Hermes's platform
+// default: ~/.hermes, on Windows %LOCALAPPDATA%\hermes (hermes_constants.py).
 func hermesHome() string {
 	if d := os.Getenv("HERMES_HOME"); d != "" {
 		return d
+	}
+	if runtime.GOOS == "windows" {
+		return filepath.Join(client.BaseDir("", "", "LOCALAPPDATA", "Local"), "hermes")
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".hermes")

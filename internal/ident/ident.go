@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -42,6 +43,9 @@ func Actor(cwd, agent string) api.Actor {
 	}
 	if name == "" && email == "" {
 		name = os.Getenv("USER")
+		if name == "" {
+			name = os.Getenv("USERNAME") // Windows
+		}
 	}
 	return api.Actor{Name: name, Email: email, Host: host, Agent: agent}
 }
@@ -57,7 +61,7 @@ func Repo(cwd string) string {
 			return n
 		}
 	}
-	top := git(cwd, "rev-parse", "--show-toplevel")
+	top := TopLevel(cwd)
 	if top == "" {
 		top, _ = filepath.Abs(cwd)
 	}
@@ -65,7 +69,13 @@ func Repo(cwd string) string {
 }
 
 // TopLevel is the root directory of the git work tree containing dir ("" outside one).
-func TopLevel(dir string) string { return git(dir, "rev-parse", "--show-toplevel") }
+// Git prints it with "/" on Windows too; it is returned in the system's form.
+func TopLevel(dir string) string {
+	if t := git(dir, "rev-parse", "--show-toplevel"); t != "" {
+		return filepath.Clean(t)
+	}
+	return ""
+}
 
 // Task is TEAMX_TASK, else the current git branch (the short commit id when detached).
 func Task(cwd string) string {
@@ -79,6 +89,9 @@ func Task(cwd string) string {
 }
 
 var scpLike = regexp.MustCompile(`^(?:[^@/]+@)?([^:/]+):(.+)$`)
+
+// windowsDrive is a local Windows path such as C:\src\repo or C:/src/repo.git (not host:path).
+var windowsDrive = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
 
 // NormalizeRemote turns any form of a git remote URL into "host/path" without credentials,
 // port, scheme or ".git", lower-cased, so every clone of a repository maps to one id:
@@ -108,7 +121,8 @@ func NormalizeRemote(u string) string {
 		if k := strings.Index(host, ":"); k >= 0 {
 			host = host[:k]
 		}
-	} else if m := scpLike.FindStringSubmatch(u); m != nil && !strings.HasPrefix(u, "/") && !strings.HasPrefix(u, ".") {
+	} else if m := scpLike.FindStringSubmatch(u); m != nil && !strings.HasPrefix(u, "/") && !strings.HasPrefix(u, ".") &&
+		!windowsDrive.MatchString(u) {
 		host, path = m[1], m[2]
 	} else {
 		return localName(u)
@@ -124,7 +138,8 @@ func NormalizeRemote(u string) string {
 	return strings.ToLower(host + "/" + path)
 }
 
+// localName is the directory name of a local remote; "\\" separates too (Windows paths).
 func localName(p string) string {
-	p = strings.TrimSuffix(strings.TrimRight(p, "/"), ".git")
-	return strings.ToLower(filepath.Base(p))
+	p = strings.TrimSuffix(strings.TrimRight(strings.ReplaceAll(p, `\`, "/"), "/"), ".git")
+	return strings.ToLower(path.Base(p))
 }

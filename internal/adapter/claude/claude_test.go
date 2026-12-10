@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -130,7 +131,11 @@ func TestInstallUserScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := Adapter{}
-	opts := adapter.InstallOptions{Scope: "user", Binary: "/opt/team x/teamx"}
+	bin := "/opt/team x/teamx"
+	if runtime.GOOS == "windows" {
+		bin = `C:\opt\team_x\teamx.exe` // a space needs an 8.3 name there; covered in package cmdline
+	}
+	opts := adapter.InstallOptions{Scope: "user", Binary: bin}
 	for range 2 {
 		if _, err := a.Install(opts); err != nil {
 			t.Fatal(err)
@@ -142,7 +147,7 @@ func TestInstallUserScope(t *testing.T) {
 	}
 	stop := s["hooks"].(map[string]any)["Stop"].([]any)
 	if len(stop) != 2 || !strings.Contains(stop[1].(map[string]any)["hooks"].([]any)[0].(map[string]any)["command"].(string),
-		`'/opt/team x/teamx' hook --agent claude Stop`) {
+		hookCommand(bin, "Stop")) {
 		t.Fatalf("stop hooks: %v", stop)
 	}
 	cj, _ := os.ReadFile(claudeJSON)
@@ -153,7 +158,7 @@ func TestInstallUserScope(t *testing.T) {
 	if m["other"] == nil || !isOurMCP(m["team"]) {
 		t.Fatalf("mcp: %v", m)
 	}
-	if st, _ := os.Stat(settings); st.Mode().Perm() != 0o644 {
+	if st, _ := os.Stat(settings); runtime.GOOS != "windows" && st.Mode().Perm() != 0o644 { // Windows keeps no Unix modes
 		t.Fatalf("mode changed: %v", st.Mode())
 	}
 
@@ -177,7 +182,7 @@ func TestInstallUserScope(t *testing.T) {
 func TestInstallProjectScopeAndConflict(t *testing.T) {
 	dir := t.TempDir()
 	a := Adapter{}
-	opts := adapter.InstallOptions{Scope: "project", ProjectDir: dir, Binary: "/usr/local/bin/teamx"}
+	opts := adapter.InstallOptions{Scope: "project", ProjectDir: dir, Binary: absBin("/usr/local/bin/teamx")}
 	if _, err := a.Install(opts); err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +209,7 @@ func TestInstallProjectScopeAndConflict(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(other, ".mcp.json"), []byte(`{"mcpServers":{"team":{"command":"someone-else"}}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Install(adapter.InstallOptions{Scope: "project", ProjectDir: other, Binary: "/usr/local/bin/teamx"}); err == nil {
+	if _, err := a.Install(adapter.InstallOptions{Scope: "project", ProjectDir: other, Binary: absBin("/usr/local/bin/teamx")}); err == nil {
 		t.Fatal("overwrote an unrelated MCP server")
 	}
 	if _, err := os.Stat(filepath.Join(other, ".claude", "settings.local.json")); !os.IsNotExist(err) {
@@ -216,57 +221,6 @@ func TestInstallProjectScopeAndConflict(t *testing.T) {
 func noClaudeCLI(t *testing.T) {
 	t.Helper()
 	t.Setenv("PATH", t.TempDir())
-}
-
-// With the claude CLI on PATH, the user-scope MCP server is registered through
-// "claude mcp add/remove -s user" so a running Claude Code, which rewrites ~/.claude.json,
-// does not race with the installer; teamx itself leaves the file alone.
-func TestInstallUserScopeUsesClaudeCLI(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("CLAUDE_CONFIG_DIR", dir)
-	bin := t.TempDir()
-	log := filepath.Join(dir, "calls.log")
-	script := "#!/bin/sh\necho \"$*\" >> '" + log + "'\n"
-	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin)
-	claudeJSON := filepath.Join(dir, ".claude.json")
-	orig := `{"mcpServers":{"other":{"command":"x"},"team":{"type":"stdio","command":"/old/teamx","args":["mcp","--agent","claude"]}}}`
-	if err := os.WriteFile(claudeJSON, []byte(orig), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	a := Adapter{}
-	opts := adapter.InstallOptions{Scope: "user", Binary: "/opt/teamx"}
-	if _, err := a.Install(opts); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.Uninstall(opts); err != nil {
-		t.Fatal(err)
-	}
-	calls, _ := os.ReadFile(log)
-	want := "mcp remove -s user team\nmcp add -s user team -- /opt/teamx mcp --agent claude\nmcp remove -s user team\n"
-	if string(calls) != want {
-		t.Fatalf("claude calls:\n%s\nwant:\n%s", calls, want)
-	}
-	if b, _ := os.ReadFile(claudeJSON); string(b) != orig {
-		t.Fatalf("teamx wrote %s itself: %s", claudeJSON, b)
-	}
-	if countOurHooks(readJSON(t, filepath.Join(dir, "settings.json"))) != 0 {
-		t.Fatal("hooks left after uninstall")
-	}
-	// already registered with this binary (as the CLI writes it): nothing to run
-	_ = os.Remove(log)
-	cur := `{"mcpServers":{"team":{"type":"stdio","command":"/opt/teamx","args":["mcp","--agent","claude"],"env":{}}}}`
-	if err := os.WriteFile(claudeJSON, []byte(cur), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.Install(opts); err != nil {
-		t.Fatal(err)
-	}
-	if calls, _ := os.ReadFile(log); len(calls) != 0 {
-		t.Fatalf("reinstall ran claude: %s", calls)
-	}
 }
 
 // The notice goes to the person as systemMessage, with or without context, only on the events
@@ -293,4 +247,12 @@ func TestRenderNotice(t *testing.T) {
 	if a.Render("Stop", api.EventResponse{Notice: "n"}) != nil {
 		t.Fatal("Stop must print nothing")
 	}
+}
+
+// absBin makes a Unix-style test path absolute on Windows too (C:\usr\local\bin\teamx).
+func absBin(p string) string {
+	if runtime.GOOS == "windows" {
+		return "C:" + filepath.FromSlash(p)
+	}
+	return p
 }

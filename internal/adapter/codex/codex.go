@@ -137,6 +137,11 @@ func (Adapter) Render(native string, resp api.EventResponse) []byte {
 // codexHome is CODEX_HOME, else ~/.codex.
 func codexHome() string {
 	if d := os.Getenv("CODEX_HOME"); d != "" {
+		// Codex canonicalizes CODEX_HOME (symlinks resolved, Windows \\?\ prefix dropped), and
+		// the hooks.json path in its trust keys is built from that form
+		if r, err := filepath.EvalSymlinks(d); err == nil {
+			d = r
+		}
 		if a, err := filepath.Abs(d); err == nil {
 			return a
 		}

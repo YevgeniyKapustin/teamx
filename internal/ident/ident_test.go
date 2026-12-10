@@ -17,6 +17,10 @@ func TestNormalizeRemote(t *testing.T) {
 		"/srv/git/project.git":                              "project",
 		"file:///srv/git/project.git":                       "project",
 		"../sibling":                                        "sibling",
+		`C:\src\Project.git`:                                "project",
+		"C:/src/project":                                    "project",
+		"file:///C:/src/project.git":                        "project",
+		`..\sibling\`:                                       "sibling",
 		"":                                                  "",
 	} {
 		if got := NormalizeRemote(in); got != want {

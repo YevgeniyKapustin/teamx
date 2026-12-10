@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/enyonee/teamx/internal/api"
@@ -30,17 +31,29 @@ type Config struct {
 	PrivatePaths []string `json:"private_paths,omitempty"`
 }
 
-// ConfigPath is TEAMX_CONFIG, else $XDG_CONFIG_HOME/teamx/config.json, else ~/.config/teamx/config.json.
+// ConfigPath is TEAMX_CONFIG, else $XDG_CONFIG_HOME/teamx/config.json, else
+// ~/.config/teamx/config.json (on Windows %APPDATA%\teamx\config.json).
 func ConfigPath() string {
 	if p := os.Getenv("TEAMX_CONFIG"); p != "" {
 		return p
 	}
-	base := os.Getenv("XDG_CONFIG_HOME")
-	if base == "" {
-		home, _ := os.UserHomeDir()
-		base = filepath.Join(home, ".config")
+	return filepath.Join(BaseDir("XDG_CONFIG_HOME", ".config", "APPDATA", "Roaming"), "teamx", "config.json")
+}
+
+// BaseDir is the per-user base directory: the XDG variable xdg when set, else on Windows the
+// variable win (APPDATA, LOCALAPPDATA) or <home>\AppData\<winDir>, else <home>/<unixDir>.
+func BaseDir(xdg, unixDir, win, winDir string) string {
+	if d := os.Getenv(xdg); d != "" {
+		return d
 	}
-	return filepath.Join(base, "teamx", "config.json")
+	home, _ := os.UserHomeDir()
+	if runtime.GOOS == "windows" {
+		if d := os.Getenv(win); d != "" {
+			return d
+		}
+		return filepath.Join(home, "AppData", winDir)
+	}
+	return filepath.Join(home, unixDir)
 }
 
 // LoadConfig reads the config file; TEAMX_URL overrides the URL.
