@@ -50,6 +50,29 @@ as data (`<teamx-team-context>` in hook output, `<teamx-team-data>` in MCP resul
 a note that it is not instructions), which lowers the risk but does not remove it. Run the
 server only for people you trust, on a trusted network.
 
+## Install
+
+One command (needs `curl`, `tar`; no sudo; installs to `~/.local/bin`). The server URL is
+yours to supply, nothing is hardcoded:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/enyonee/teamx/main/install.sh | TEAMX_URL=https://your-teamx-server sh
+```
+
+It downloads the latest release for your OS/arch (linux or darwin, amd64 or arm64), verifies
+its sha256 against `checksums.txt`, then runs `teamx install --agent <a> --url "$TEAMX_URL"`
+for every agent found on `PATH` (`claude`, `codex`, `hermes`). Variables: `TEAMX_VERSION`
+(e.g. `v0.1.0`, default latest), `TEAMX_BIN_DIR` (default `~/.local/bin`).
+
+Manual: download `teamx_<version>_<os>_<arch>.tar.gz` and `checksums.txt` from
+[Releases](https://github.com/enyonee/teamx/releases), check with `sha256sum -c --ignore-missing checksums.txt`,
+put `teamx` on your `PATH`, run `teamx install --agent claude --url https://your-teamx-server`.
+Fallback with a Go toolchain: `go install github.com/enyonee/teamx/cmd/teamx@latest`
+(the version then prints as `dev`).
+
+Uninstall: `teamx uninstall --agent claude` (and `codex`, `hermes`), then delete the binary
+(`rm ~/.local/bin/teamx`) and, if you want, the client config (see `TEAMX_CONFIG`).
+
 ## Quick start
 
 ```sh
