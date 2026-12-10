@@ -64,6 +64,9 @@ func Repo(cwd string) string {
 	return filepath.Base(top)
 }
 
+// TopLevel is the root directory of the git work tree containing dir ("" outside one).
+func TopLevel(dir string) string { return git(dir, "rev-parse", "--show-toplevel") }
+
 // Task is TEAMX_TASK, else the current git branch (the short commit id when detached).
 func Task(cwd string) string {
 	if t := os.Getenv("TEAMX_TASK"); t != "" {

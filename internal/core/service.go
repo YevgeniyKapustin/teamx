@@ -64,11 +64,15 @@ type Config struct {
 	// SessionIdle: an active session without events for this long is closed by Sweep. Some
 	// agents have no reliable session-end signal (Hermes ends per turn, Codex may be killed).
 	SessionIdle time.Duration
+	// OverlapWindow: files changed by another person's live session within this window
+	// overlap with the same files changed now.
+	OverlapWindow time.Duration
 }
 
 // DefaultConfig returns the defaults.
 func DefaultConfig() Config {
-	return Config{DigestChars: 2500, QuestionTTL: 24 * time.Hour, MaxHops: 4, SessionIdle: 2 * time.Hour}
+	return Config{DigestChars: 2500, QuestionTTL: 24 * time.Hour, MaxHops: 4, SessionIdle: 2 * time.Hour,
+		OverlapWindow: 8 * time.Hour}
 }
 
 // Service implements the API on a Postgres pool.
@@ -92,6 +96,9 @@ func New(pool *pgxpool.Pool, cfg Config) *Service {
 	}
 	if cfg.SessionIdle <= 0 {
 		cfg.SessionIdle = d.SessionIdle
+	}
+	if cfg.OverlapWindow <= 0 {
+		cfg.OverlapWindow = d.OverlapWindow
 	}
 	return &Service{pool: pool, cfg: cfg, now: time.Now}
 }
@@ -371,6 +378,8 @@ func (s *Service) dispatch(ctx context.Context, tx pgx.Tx, ev *api.Event) (api.E
 		return s.turnEnd(ctx, tx, ev)
 	case api.SessionEnd:
 		return s.sessionEnd(ctx, tx, ev)
+	case api.Touch:
+		return s.touch(ctx, tx, ev)
 	case api.Decision:
 		sid := ""
 		if ev.SessionID != "" {
@@ -543,9 +552,11 @@ func (s *Service) sessionEnd(ctx context.Context, tx pgx.Tx, ev *api.Event) (api
 			return api.EventResponse{}, err
 		}
 	}
-	_, err = s.addEvent(ctx, tx, x.ID, x.UserKey, x.UserName, x.Repo, x.Task, "session_end",
-		fmt.Sprintf("%s closed a session (%s)", x.UserName, clip(ev.Reason, 40)), nil)
-	return api.EventResponse{}, err
+	if _, err = s.addEvent(ctx, tx, x.ID, x.UserKey, x.UserName, x.Repo, x.Task, "session_end",
+		fmt.Sprintf("%s closed a session (%s)", x.UserName, clip(ev.Reason, 40)), nil); err != nil {
+		return api.EventResponse{}, err
+	}
+	return api.EventResponse{}, s.saveHandoffs(ctx, tx, []string{x.ID})
 }
 
 var turnSplit = func(text string) []string {
@@ -616,8 +627,19 @@ func (s *Service) digest(ctx context.Context, tx pgx.Tx, x *session) (string, st
 	}
 	lines := []string{
 		fmt.Sprintf("[teamx] Team activity in repository %s over the last %d h (you are %s).", repo, recentHours, x.UserName),
-		"Teammates' sessions:",
 	}
+	// the handoff and the overlaps come first: the body is cut from the end
+	h, err := s.claimHandoff(ctx, tx, x)
+	if err != nil {
+		return "", "", err
+	}
+	lines = append(lines, handoffLines(h)...)
+	ovs, err := s.overlaps(ctx, tx, x, x.Repo, nil, true)
+	if err != nil {
+		return "", "", err
+	}
+	lines = append(lines, overlapLines(ovs)...)
+	lines = append(lines, "Teammates' sessions:")
 	if len(others) == 0 {
 		lines = append(lines, "- none")
 	}
@@ -688,7 +710,7 @@ func (s *Service) digest(ctx context.Context, tx pgx.Tx, x *session) (string, st
 	if len(body) > room {
 		body = clipBytes(body, room-16) + "\n…(truncated)"
 	}
-	return strings.Join(append(append([]string{body}, inbox...), foot...), "\n"), notice, nil
+	return strings.Join(append(append([]string{body}, inbox...), foot...), "\n"), joinNotices(overlapNotice(ovs), notice), nil
 }
 
 func clipBytes(s string, n int) string {
@@ -941,6 +963,16 @@ func (s *Service) updates(ctx context.Context, tx pgx.Tx, x *session) (string, s
 			lines = append(lines, fmt.Sprintf("- %s [%s] %s", e.User, e.Kind, oneLine(e.Text, 200)))
 		}
 	}
+	ovs, err := s.overlaps(ctx, tx, x, x.Repo, nil, true)
+	if err != nil {
+		return "", "", err
+	}
+	if len(ovs) > 0 {
+		if len(lines) == 0 {
+			lines = append(lines, "[teamx]")
+		}
+		lines = append(lines, overlapLines(ovs)...)
+	}
 	inbox, notice, err := s.inboxLines(ctx, tx, x.UserKey, false, s.cfg.DigestChars)
 	if err != nil {
 		return "", "", err
@@ -951,7 +983,7 @@ func (s *Service) updates(ctx context.Context, tx pgx.Tx, x *session) (string, s
 		}
 		lines = append(lines, inbox...)
 	}
-	return strings.Join(lines, "\n"), notice, nil
+	return strings.Join(lines, "\n"), joinNotices(overlapNotice(ovs), notice), nil
 }
 
 // ---------------------------------------------------------------- queries and actions
@@ -1391,8 +1423,23 @@ func (s *Service) Feed(ctx context.Context, repo string, sinceID int64, limit in
 
 // Sweep expires overdue questions, closes idle sessions and forgets old client event ids.
 func (s *Service) Sweep(ctx context.Context) error {
-	if _, err := s.pool.Exec(ctx, `UPDATE sessions SET status='ended', ended_at=heartbeat_at
-		WHERE status='active' AND heartbeat_at < now() - make_interval(secs => $1)`, s.cfg.SessionIdle.Seconds()); err != nil {
+	// idle sessions are closed and leave their handoffs in one transaction
+	if err := s.tx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `UPDATE sessions SET status='ended', ended_at=heartbeat_at
+			WHERE status='active' AND heartbeat_at < now() - make_interval(secs => $1) RETURNING id`, s.cfg.SessionIdle.Seconds())
+		if err != nil {
+			return err
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		return s.saveHandoffs(ctx, tx, ids)
+	}); err != nil {
+		return err
+	}
+	if _, err := s.pool.Exec(ctx, `WITH t AS (DELETE FROM touches WHERE touched_at < now() - make_interval(secs => $1))
+		DELETE FROM overlap_seen WHERE ts < now() - make_interval(secs => $1)`, touchRetention.Seconds()); err != nil {
 		return err
 	}
 	if _, err := s.pool.Exec(ctx, `UPDATE inbox SET status='expired' WHERE status IN ('pending','delivered')

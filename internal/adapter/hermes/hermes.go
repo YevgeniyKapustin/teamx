@@ -10,6 +10,9 @@
 //	subagent_stop        subagent_done (child_role, child_summary) in the parent session
 //	on_session_finalize  session_end (CLI/TUI/gateway teardown). It may not fire on a crash;
 //	                     the server then closes the session after --session-idle.
+//	post_tool_call       touch, after write_file and patch (matcher): the files they changed,
+//	                     reported for the parent session when a delegated child edits. An
+//	                     observer hook: it cannot inject, so overlaps reach the next pre_llm_call.
 //
 // on_session_end fires at the end of every TURN in Hermes (not of the session) and
 // on_session_start cannot inject; both are accepted and ignored.
@@ -21,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/enyonee/teamx/internal/adapter"
@@ -30,11 +34,17 @@ import (
 
 const excerptRunes = 30_000
 
-// hookEvents are the events install wires, with their hook timeouts in seconds.
+// hookEvents are the events install wires, with their hook timeouts in seconds and tool
+// matchers (a regex Hermes matches against the whole tool name).
 var hookEvents = []struct {
 	Name    string
 	Timeout int
-}{{"pre_llm_call", 10}, {"post_llm_call", 10}, {"subagent_stop", 10}, {"on_session_finalize", 10}}
+	Matcher string
+}{{"pre_llm_call", 10, ""}, {"post_llm_call", 10, ""}, {"subagent_stop", 10, ""}, {"on_session_finalize", 10, ""},
+	{"post_tool_call", 10, EditTools}}
+
+// EditTools are Hermes' file-editing tools (tools/file_tools.py), a post_tool_call matcher.
+const EditTools = "write_file|patch"
 
 // Adapter implements adapter.Adapter for Hermes Agent.
 type Adapter struct{}
@@ -57,7 +67,13 @@ func (Adapter) NativeEvents() []string {
 type payload struct {
 	SessionID string `json:"session_id"`
 	Cwd       string `json:"cwd"`
-	Extra     struct {
+	ToolName  string `json:"tool_name"`
+	ToolInput struct {
+		Path  string `json:"path"`
+		Mode  string `json:"mode"`
+		Patch string `json:"patch"`
+	} `json:"tool_input"`
+	Extra struct {
 		UserMessage         json.RawMessage   `json:"user_message"`
 		AssistantResponse   json.RawMessage   `json:"assistant_response"`
 		ConversationHistory []json.RawMessage `json:"conversation_history"`
@@ -68,6 +84,7 @@ type payload struct {
 		ChildSummary        json.RawMessage   `json:"child_summary"`
 		ChildStatus         json.RawMessage   `json:"child_status"`
 		Reason              json.RawMessage   `json:"reason"`
+		Status              json.RawMessage   `json:"status"`
 	} `json:"extra"`
 }
 
@@ -119,7 +136,7 @@ func (Adapter) ParseAll(native string, input []byte) ([]*api.Event, error) {
 	switch native {
 	case "on_session_start", "on_session_end":
 		return nil, nil
-	case "pre_llm_call", "post_llm_call", "subagent_stop", "on_session_finalize":
+	case "pre_llm_call", "post_llm_call", "subagent_stop", "on_session_finalize", "post_tool_call":
 	default:
 		return nil, fmt.Errorf("unknown Hermes event %q", native)
 	}
@@ -138,6 +155,23 @@ func (Adapter) ParseAll(native string, input []byte) ([]*api.Event, error) {
 	// parent's subagent_stop, so the child's own turns are not reported.
 	child := text(in.Extra.ParentSessionID) != "" || info.Parent != ""
 	switch native {
+	case "post_tool_call":
+		if st := text(in.Extra.Status); st != "" && st != "ok" {
+			return nil, nil
+		}
+		paths := toolPaths(in.ToolName, in.ToolInput.Path, in.ToolInput.Mode, in.ToolInput.Patch)
+		if len(paths) == 0 {
+			return nil, nil
+		}
+		if child {
+			// a delegated child's edits are the parent session's work
+			parent := text(in.Extra.ParentSessionID)
+			if parent == "" {
+				parent = info.Parent
+			}
+			ev.SessionID = parent
+		}
+		ev.Type, ev.Paths = api.Touch, paths
 	case "pre_llm_call":
 		if child {
 			return nil, nil
@@ -234,4 +268,33 @@ func hermesHome() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".hermes")
+}
+
+// v4aHeaders are the lines of a V4A patch (patch mode "patch") that name a file.
+var v4aHeaders = []string{"*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "}
+
+// toolPaths lists the files write_file or patch changed: the path argument, or for a V4A patch
+// the files named in it.
+func toolPaths(tool, path, mode, patch string) []string {
+	if tool != "write_file" && tool != "patch" {
+		return nil
+	}
+	var out []string
+	add := func(p string) {
+		if p = strings.TrimSpace(p); p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	if tool == "patch" && mode == "patch" {
+		for _, line := range strings.Split(patch, "\n") {
+			for _, h := range v4aHeaders {
+				if p, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), h); ok {
+					add(p)
+				}
+			}
+		}
+		return out
+	}
+	add(path)
+	return out
 }

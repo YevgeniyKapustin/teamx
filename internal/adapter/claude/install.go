@@ -169,8 +169,12 @@ func (Adapter) Install(o adapter.InstallOptions) ([]string, error) {
 	}
 	for _, ev := range events {
 		groups, _ := hooks[ev].([]any)
-		hooks[ev] = append(groups, map[string]any{"hooks": []any{map[string]any{
-			"type": "command", "command": HookCommand(o.Binary, ev), "timeout": hookTimeout}}})
+		group := map[string]any{"hooks": []any{map[string]any{
+			"type": "command", "command": HookCommand(o.Binary, ev), "timeout": hookTimeout}}}
+		if m := matchers[ev]; m != "" {
+			group["matcher"] = m
+		}
+		hooks[ev] = append(groups, group)
 	}
 	settings.Data["hooks"] = hooks
 	if o.Scope == "project" {

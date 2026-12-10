@@ -177,6 +177,57 @@ CREATE INDEX inbox_open_from ON inbox(from_user) WHERE status IN ('pending','del
 CREATE INDEX inbox_unseen ON inbox(from_user) WHERE NOT outcome_seen AND status IN ('answered','expired');
 CREATE INDEX inbox_open_expiry ON inbox(expires_at) WHERE status IN ('pending','delivered');
 `},
+	{3, "work overlaps (touched files) and task handoffs", `
+-- files a session changed, relative to the repository root; one row per (session, file)
+CREATE TABLE touches(
+  session_id  text NOT NULL,
+  user_key    text NOT NULL,
+  repo        text NOT NULL DEFAULT '',
+  path        text NOT NULL,
+  first_at    timestamptz NOT NULL DEFAULT now(),
+  touched_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (session_id, repo, path)
+);
+-- "who else touched this file in this repository in the last N hours"
+CREATE INDEX touches_repo_path_ts ON touches(repo, path, touched_at DESC);
+-- the purge of old touches
+CREATE INDEX touches_ts ON touches(touched_at);
+
+-- "who else works on the same task in this repository right now"
+CREATE INDEX sessions_repo_task_active ON sessions(repo, task, heartbeat_at) WHERE status = 'active';
+
+-- overlaps already shown to a session (path '' = the same task): each is shown once
+CREATE TABLE overlap_seen(
+  session_id        text NOT NULL,
+  other_session_id  text NOT NULL,
+  path              text NOT NULL,
+  ts                timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (session_id, other_session_id, path)
+);
+CREATE INDEX overlap_seen_ts ON overlap_seen(ts);
+
+-- what a closed session leaves for the next session on the same task; claimed_by is the
+-- first new session that received it in its digest
+CREATE TABLE handoffs(
+  session_id  text PRIMARY KEY,
+  user_key    text NOT NULL,
+  user_name   text NOT NULL DEFAULT '',
+  agent       text NOT NULL DEFAULT '',
+  repo        text NOT NULL DEFAULT '',
+  task        text NOT NULL,
+  goal        text NOT NULL DEFAULT '',
+  result      text NOT NULL DEFAULT '',
+  plan        text NOT NULL DEFAULT '',
+  decisions   text[] NOT NULL DEFAULT '{}',
+  files       text[] NOT NULL DEFAULT '{}',
+  ended_at    timestamptz NOT NULL DEFAULT now(),
+  claimed_by  text,
+  claimed_at  timestamptz
+);
+CREATE INDEX handoffs_repo_task ON handoffs(repo, task, ended_at DESC);
+-- a handoff lists the decisions its session recorded
+CREATE INDEX knowledge_session ON knowledge(session_id, id) WHERE session_id <> '';
+`},
 }
 
 const migrateLockKey = 0x7465616d78310001 // "teamx1"

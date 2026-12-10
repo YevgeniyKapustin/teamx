@@ -2,8 +2,9 @@
 // hooks.json / config.toml wiring.
 //
 // Native events (Codex hooks, enabled by default since 0.170): SessionStart, UserPromptSubmit,
-// Stop, SubagentStop, SessionEnd. The stdin JSON is close to Claude Code's. Context is injected
-// through hookSpecificOutput.additionalContext on SessionStart and UserPromptSubmit.
+// Stop, SubagentStop, SessionEnd, and PostToolUse for apply_patch (touch: the files named in the
+// patch). The stdin JSON is close to Claude Code's. Context is injected through
+// hookSpecificOutput.additionalContext on SessionStart, UserPromptSubmit and PostToolUse.
 //
 // Codex kills SessionEnd hooks after 1 s by default (3 s at most), so session_end is deferred:
 // the hook writes it to the local spool and a detached process delivers it.
@@ -17,6 +18,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/enyonee/teamx/internal/adapter"
@@ -29,7 +31,11 @@ const (
 	excerptRunes = 30_000
 )
 
-var events = []string{"SessionStart", "UserPromptSubmit", "Stop", "SubagentStop", "SessionEnd"}
+var events = []string{"SessionStart", "UserPromptSubmit", "Stop", "SubagentStop", "SessionEnd", "PostToolUse"}
+
+// matchers limit an event's hook to some tools: PostToolUse runs only after apply_patch, Codex's
+// file-editing tool (codex-rs/core/src/tools/hook_names.rs; "Edit" and "Write" are aliases).
+var matchers = map[string]string{"PostToolUse": "apply_patch"}
 
 // Adapter implements adapter.Adapter for Codex.
 type Adapter struct{}
@@ -56,6 +62,10 @@ type hookInput struct {
 	AgentType            string `json:"agent_type"`
 	LastAssistantMessage string `json:"last_assistant_message"`
 	Reason               string `json:"reason"`
+	ToolName             string `json:"tool_name"`
+	ToolInput            struct {
+		Command string `json:"command"`
+	} `json:"tool_input"`
 }
 
 // Parse implements adapter.Adapter.
@@ -87,6 +97,12 @@ func (Adapter) Parse(native string, input []byte) (*api.Event, error) {
 	case "SessionEnd":
 		ev.Type, ev.Reason = api.SessionEnd, in.Reason
 		ev.Transcript = TranscriptExcerpt(transcriptPath(in))
+	case "PostToolUse":
+		paths := PatchPaths(in.ToolInput.Command)
+		if len(paths) == 0 {
+			return nil, nil
+		}
+		ev.Type, ev.Paths = api.Touch, paths
 	default:
 		return nil, fmt.Errorf("unknown Codex event %q", native)
 	}
@@ -95,7 +111,7 @@ func (Adapter) Parse(native string, input []byte) (*api.Event, error) {
 
 // Render implements adapter.Adapter.
 func (Adapter) Render(native string, resp api.EventResponse) []byte {
-	if (resp.Context == "" && resp.Notice == "") || (native != "SessionStart" && native != "UserPromptSubmit") {
+	if (resp.Context == "" && resp.Notice == "") || (native != "SessionStart" && native != "UserPromptSubmit" && native != "PostToolUse") {
 		return nil
 	}
 	out := map[string]any{}
@@ -207,4 +223,23 @@ func TranscriptExcerpt(path string) string {
 // injected reports user-role text that Codex adds itself (AGENTS.md, environment context, ...).
 func injected(t string) bool {
 	return strings.HasPrefix(t, "<") || strings.HasPrefix(t, "# AGENTS.md instructions")
+}
+
+// patchHeaders are the apply_patch lines that name a file (relative to the tool's cwd or absolute).
+var patchHeaders = []string{"*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "}
+
+// PatchPaths lists the files an apply_patch envelope changes, in order, without duplicates.
+func PatchPaths(patch string) []string {
+	var out []string
+	for _, line := range strings.Split(patch, "\n") {
+		line = strings.TrimRight(line, "\r")
+		for _, h := range patchHeaders {
+			if p, ok := strings.CutPrefix(line, h); ok {
+				if p = strings.TrimSpace(p); p != "" && !slices.Contains(out, p) {
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
 }
