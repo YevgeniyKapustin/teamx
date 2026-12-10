@@ -14,10 +14,11 @@ const (
 	TurnEnd      = "turn_end"      // the agent finished a turn (final message, transcript excerpt)
 	SessionEnd   = "session_end"   // the session closed
 	Decision     = "decision"      // an explicit decision / finding recorded by the agent
+	Touch        = "touch"         // the agent changed files (Paths); response warns about overlaps
 )
 
 // EventTypes lists every neutral event type.
-var EventTypes = []string{SessionStart, Prompt, SubagentDone, TurnEnd, SessionEnd, Decision}
+var EventTypes = []string{SessionStart, Prompt, SubagentDone, TurnEnd, SessionEnd, Decision, Touch}
 
 // Knowledge kinds accepted by Decision events and /v1/remember.
 var KnowledgeKinds = []string{"decision", "finding", "lesson"}
@@ -65,7 +66,8 @@ type Event struct {
 	Repo      string `json:"repo,omitempty"`
 	Task      string `json:"task,omitempty"`
 	Cwd       string `json:"cwd,omitempty"`
-	// Source: session_start origin (startup, resume, compact, clear).
+	// Source: session_start origin (startup, resume, compact, clear); for touch, "spool" when
+	// the client delivers it late (the files are recorded, overlaps wait for the next prompt).
 	Source string `json:"source,omitempty"`
 	// Text: prompt text (prompt), final assistant message (turn_end, subagent_done),
 	// decision text (decision).
@@ -77,6 +79,9 @@ type Event struct {
 	Reason    string `json:"reason,omitempty"`
 	// Transcript: scrubbed excerpt of the conversation (turn_end, session_end).
 	Transcript string `json:"transcript,omitempty"`
+	// Paths: files the agent changed (touch), relative to the repository root, "/" separated.
+	// Adapters may leave them absolute or relative to Cwd; the hook runner normalises them.
+	Paths []string `json:"paths,omitempty"`
 }
 
 // EventResponse is the server's answer to an event.
@@ -187,4 +192,27 @@ type Person struct {
 // ErrorResponse is the body of every non-2xx answer.
 type ErrorResponse struct {
 	Error string `json:"error"`
+}
+
+// Handoff is what a closed session left for the next one on the same task: built by the
+// server from the session card, its decisions and the files it changed (no LLM).
+type Handoff struct {
+	Session   string   `json:"session"`
+	User      string   `json:"user"`
+	UserKey   string   `json:"user_key"`
+	Agent     string   `json:"agent"`
+	Repo      string   `json:"repo"`
+	Task      string   `json:"task"`
+	Goal      string   `json:"goal"`
+	Result    string   `json:"result"`
+	Plan      string   `json:"plan"`
+	Decisions []string `json:"decisions"`
+	Files     []string `json:"files"`
+	EndedAt   string   `json:"ended_at"`
+	Ended     string   `json:"ended"`
+}
+
+// HandoffResponse is returned by GET /v1/handoff: the latest handoffs of a task, newest first.
+type HandoffResponse struct {
+	Handoffs []Handoff `json:"handoffs"`
 }

@@ -161,10 +161,13 @@ func TestInstallUninstall(t *testing.T) {
 		groups := h.Hooks[ev]
 		gi := len(groups) - 1
 		key := stateKey(hooksPath, ev, gi, 0)
-		want := TrustHash(ev, "", groups[gi].Hooks[0])
+		want := TrustHash(ev, matchers[ev], groups[gi].Hooks[0])
 		if got := c.Hooks.State[key].TrustedHash; got != want {
 			t.Fatalf("%s: trust %q, want %q", key, got, want)
 		}
+	}
+	if pt := h.Hooks["PostToolUse"]; len(pt) != 1 || pt[0].Matcher != "apply_patch" {
+		t.Fatalf("PostToolUse: %+v", pt)
 	}
 	if h.Hooks["SessionEnd"][0].Hooks[0]["timeout"].(float64) != 2 {
 		t.Fatal("SessionEnd timeout")

@@ -1,8 +1,8 @@
 // Package claude is the Claude Code adapter: hook input/output and settings wiring.
 //
-// Native events: SessionStart, UserPromptSubmit, SubagentStop, Stop, SessionEnd.
-// Context is injected through hookSpecificOutput.additionalContext on SessionStart and
-// UserPromptSubmit.
+// Native events: SessionStart, UserPromptSubmit, SubagentStop, Stop, SessionEnd, and
+// PostToolUse for the file-editing tools (touch). Context is injected through
+// hookSpecificOutput.additionalContext on SessionStart, UserPromptSubmit and PostToolUse.
 package claude
 
 import (
@@ -24,7 +24,13 @@ const (
 	excerptRunes = 30_000
 )
 
-var events = []string{"SessionStart", "UserPromptSubmit", "SubagentStop", "Stop", "SessionEnd"}
+var events = []string{"SessionStart", "UserPromptSubmit", "SubagentStop", "Stop", "SessionEnd", "PostToolUse"}
+
+// matchers limit an event's hook to some tools: PostToolUse runs only after a file edit.
+var matchers = map[string]string{"PostToolUse": EditTools}
+
+// EditTools are Claude Code's file-editing tools (a PostToolUse matcher).
+const EditTools = "Edit|Write|MultiEdit|NotebookEdit"
 
 // Adapter implements adapter.Adapter for Claude Code.
 type Adapter struct{}
@@ -48,6 +54,11 @@ type hookInput struct {
 	AgentID              string `json:"agent_id"`
 	LastAssistantMessage string `json:"last_assistant_message"`
 	Reason               string `json:"reason"`
+	ToolName             string `json:"tool_name"`
+	ToolInput            struct {
+		FilePath     string `json:"file_path"`
+		NotebookPath string `json:"notebook_path"`
+	} `json:"tool_input"`
 }
 
 // Parse implements adapter.Adapter.
@@ -75,6 +86,15 @@ func (Adapter) Parse(native string, input []byte) (*api.Event, error) {
 	case "SessionEnd":
 		ev.Type, ev.Reason = api.SessionEnd, in.Reason
 		ev.Transcript = TranscriptExcerpt(in.TranscriptPath)
+	case "PostToolUse":
+		p := in.ToolInput.FilePath
+		if p == "" {
+			p = in.ToolInput.NotebookPath
+		}
+		if p == "" {
+			return nil, nil
+		}
+		ev.Type, ev.Paths = api.Touch, []string{p}
 	default:
 		return nil, fmt.Errorf("unknown Claude Code event %q", native)
 	}
@@ -83,7 +103,7 @@ func (Adapter) Parse(native string, input []byte) (*api.Event, error) {
 
 // Render implements adapter.Adapter.
 func (Adapter) Render(native string, resp api.EventResponse) []byte {
-	if (resp.Context == "" && resp.Notice == "") || (native != "SessionStart" && native != "UserPromptSubmit") {
+	if (resp.Context == "" && resp.Notice == "") || (native != "SessionStart" && native != "UserPromptSubmit" && native != "PostToolUse") {
 		return nil
 	}
 	out := map[string]any{}

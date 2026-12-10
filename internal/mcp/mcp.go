@@ -1,5 +1,5 @@
 // Package mcp is a stdio MCP server (JSON-RPC 2.0, newline-delimited) with the team tools:
-// team_now, team_ask, team_reply, team_inbox, team_remember. It is agent-neutral: any agent that speaks
+// team_now, team_ask, team_reply, team_inbox, team_remember, team_handoff. It is agent-neutral: any agent that speaks
 // MCP over stdio can use it.
 package mcp
 
@@ -51,11 +51,16 @@ var tools = []map[string]any{
 		"inputSchema": map[string]any{"type": "object", "required": []string{"text"},
 			"properties": map[string]any{"text": map[string]any{"type": "string"},
 				"kind": map[string]any{"type": "string", "enum": api.KnowledgeKinds}}}},
+	{"name": "team_handoff",
+		"description": "What the latest closed sessions on a task left for the next one: goal, latest result, plan, " +
+			"decisions and files changed (newest first). Default: the current task and repository.",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+			"task": map[string]any{"type": "string"}, "repo": map[string]any{"type": "string"}}}},
 }
 
 // teamData marks the tools whose results carry what teammates' agents reported; those are
 // framed as data so that text written by anyone on the network is not taken as instructions.
-var teamData = map[string]bool{"team_now": true, "team_ask": true, "team_inbox": true}
+var teamData = map[string]bool{"team_now": true, "team_ask": true, "team_inbox": true, "team_handoff": true}
 
 const (
 	dataOpen     = "<teamx-team-data>"
@@ -213,6 +218,16 @@ func (s *Server) call(name string, raw json.RawMessage) (any, error) {
 		err := s.Client.Do(ctx, "POST", "/v1/remember", api.RememberRequest{Actor: actor, Repo: repo,
 			Task: ident.Task(s.Cwd), Kind: args.Kind, Text: redact.String(args.Text)}, &out)
 		return out, err
+	case "team_handoff":
+		task, r := args.Task, args.Repo
+		if task == "" {
+			task = ident.Task(s.Cwd)
+			if r == "" {
+				r = repo
+			}
+		}
+		var out api.HandoffResponse
+		return out, s.Client.Do(ctx, "GET", "/v1/handoff?"+url.Values{"repo": {r}, "task": {task}}.Encode(), nil, &out)
 	}
 	return nil, fmt.Errorf("unknown tool %q", name)
 }

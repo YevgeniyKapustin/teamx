@@ -272,8 +272,11 @@ func (Adapter) Install(o adapter.InstallOptions) ([]string, error) {
 			seq = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
 			set(hooks, e.Name, seq)
 		}
-		seq.Content = append(seq.Content, mapping(scalar("command"), scalar(HookCommand(o.Binary, e.Name)),
-			scalar("timeout"), intNode(e.Timeout)))
+		entry := mapping(scalar("command"), scalar(HookCommand(o.Binary, e.Name)), scalar("timeout"), intNode(e.Timeout))
+		if e.Matcher != "" {
+			entry.Content = append(entry.Content, scalar("matcher"), scalar(e.Matcher))
+		}
+		seq.Content = append(seq.Content, entry)
 	}
 	if servers == nil {
 		servers = mapping()

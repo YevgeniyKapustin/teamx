@@ -36,6 +36,7 @@ const (
 //	POST /v1/remember  record a decision / finding / lesson
 //	GET  /v1/inbox     ?user=  questions to and from a user
 //	GET  /v1/feed      ?repo=&since_id=&limit=  events after a cursor
+//	GET  /v1/handoff   ?repo=&task=  what closed sessions left for the next one on a task
 func Handler(svc *core.Service, ping func(context.Context) error, log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -69,6 +70,10 @@ func Handler(svc *core.Service, ping func(context.Context) error, log *slog.Logg
 			return
 		}
 		out, err := svc.Inbox(r.Context(), user)
+		respond(w, log, out, err)
+	})
+	mux.HandleFunc("GET /v1/handoff", func(w http.ResponseWriter, r *http.Request) {
+		out, err := svc.Handoffs(r.Context(), r.URL.Query().Get("repo"), r.URL.Query().Get("task"))
 		respond(w, log, out, err)
 	})
 	mux.HandleFunc("GET /v1/feed", func(w http.ResponseWriter, r *http.Request) {

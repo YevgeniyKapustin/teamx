@@ -102,6 +102,10 @@ func run(agent, native string, stdin io.Reader, stdout io.Writer, c *client.Clie
 	if err != nil || len(evs) == 0 {
 		return err
 	}
+	evs = splitTouches(evs)
+	if len(evs) == 0 {
+		return nil
+	}
 	for _, ev := range evs {
 		prepare(ev, a.Name())
 	}
@@ -115,14 +119,20 @@ func run(agent, native string, stdin io.Reader, stdout io.Writer, c *client.Clie
 	}
 
 	if left := downLeft(c.URL); left > 0 {
+		if err := spoolTouches(evs); err != nil {
+			return err
+		}
 		return fmt.Errorf("server %s unreachable a moment ago; not trying for another %ds", c.URL, int(left.Seconds())+1)
 	}
 	var contexts, notices []string
-	for _, ev := range evs {
+	for i, ev := range evs {
 		resp, err := send(c, ev)
 		if err != nil {
 			if !client.IsHTTP(err) {
 				markDown(c.URL)
+				if serr := spoolTouches(evs[i:]); serr != nil {
+					return serr
+				}
 			}
 			return err
 		}
@@ -203,6 +213,114 @@ func clearDown() {
 	if _, err := os.Stat(downFile()); err == nil {
 		_ = os.Remove(downFile())
 	}
+}
+
+// spoolTouches keeps touch events for later delivery when the server is unreachable (other
+// events are about the moment and are dropped). A late touch is marked so the server records
+// the files without claiming overlaps: the session sees them on its next prompt.
+func spoolTouches(evs []*api.Event) error {
+	for _, ev := range evs {
+		if ev.Type != api.Touch {
+			continue
+		}
+		ev.Source = "spool"
+		if _, err := spool.Put(spool.Dir(), ev); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// splitTouches turns the paths of touch events into paths relative to their repository root,
+// one event per repository (Cwd set to the root, so repository and task follow the files).
+// Paths may come absolute or relative to the event's Cwd; files outside the directory tree of
+// a repository or of Cwd are dropped, and so is a touch with no paths left.
+func splitTouches(evs []*api.Event) []*api.Event {
+	var out []*api.Event
+	tops := map[string]string{}
+	for _, ev := range evs {
+		if ev.Type != api.Touch {
+			out = append(out, ev)
+			continue
+		}
+		cwd := ev.Cwd
+		if cwd == "" {
+			cwd, _ = os.Getwd()
+		}
+		byRoot := map[string]*api.Event{}
+		var order []string
+		for _, p := range ev.Paths {
+			if strings.TrimSpace(p) == "" {
+				continue
+			}
+			if strings.HasPrefix(p, "~/") {
+				if home, err := os.UserHomeDir(); err == nil {
+					p = filepath.Join(home, p[2:])
+				}
+			}
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(cwd, p)
+			}
+			p = realPath(p)
+			root := repoRoot(filepath.Dir(p), tops)
+			if root == "" {
+				root = realPath(cwd)
+			}
+			rel, err := filepath.Rel(root, p)
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			e := byRoot[root]
+			if e == nil {
+				cp := *ev
+				cp.Cwd, cp.Paths = root, nil
+				e = &cp
+				byRoot[root] = e
+				order = append(order, root)
+			}
+			e.Paths = append(e.Paths, filepath.ToSlash(rel))
+		}
+		for _, r := range order {
+			out = append(out, byRoot[r])
+		}
+	}
+	return out
+}
+
+// realPath resolves symbolic links in the existing part of p (git reports resolved roots).
+func realPath(p string) string {
+	p = filepath.Clean(p)
+	rest := ""
+	for d := p; ; d = filepath.Dir(d) {
+		if r, err := filepath.EvalSymlinks(d); err == nil {
+			return filepath.Join(r, rest)
+		}
+		if filepath.Dir(d) == d {
+			return p
+		}
+		rest = filepath.Join(filepath.Base(d), rest)
+	}
+}
+
+// repoRoot is the git top-level directory of dir or of its nearest existing parent ("" when
+// none); results are cached per directory.
+func repoRoot(dir string, cache map[string]string) string {
+	for {
+		if _, err := os.Stat(dir); err == nil {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+	if r, ok := cache[dir]; ok {
+		return r
+	}
+	r := ident.TopLevel(dir)
+	cache[dir] = r
+	return r
 }
 
 // prepare fills the fields every adapter leaves to the runner and scrubs secrets.
