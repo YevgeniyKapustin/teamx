@@ -69,14 +69,18 @@ changed the same file within the last 8 hours, or works on the same task (branch
 `TEAMX_TASK`; default branches such as `main` do not count), both sides are told once: the
 team context block gets an `Overlaps` section, and the person sees a one-line notice, e.g.
 `teamx: overlap: Alexey (session 3f2a9c1d, task LFS-9030) is changing internal/x.go`. The one
-who edits second hears it right after the edit, the other on their next prompt. Nothing is
-locked. A touch that cannot reach the server waits in the local spool.
+who edits second hears it right after the edit (Hermes, whose edit hook cannot answer, on its
+next prompt), the other on their next prompt. Nothing is locked. A touch that cannot reach the
+server waits in the local spool. Files edited in another repository count for that repository
+and are listed with its name.
 
 **Handoffs.** When a session closes (end event or `--session-idle`), the server keeps a
 handoff for its task, assembled from what it already has (no LLM): goal, latest result, plan,
 the decisions the session recorded and the files it changed. The first new session on that
 task, by anyone, gets a short `Handoff` section at the top of its digest; `team_handoff`
-returns the latest handoffs of a task in full.
+returns the latest handoffs of a task in full. A touch that arrives after the session closed
+(from the spool) adds its files to the handoff and leaves the session closed. Handoffs are
+kept for 30 days (`--handoff-retention`).
 
 ## Security: no authentication
 
@@ -151,7 +155,7 @@ after failing to reach the server they skip it for a minute, so only one hook wa
 | `TEAMX_DATABASE_URL` / `--database-url` | Postgres URL for `serve` (`DATABASE_URL` is the fallback); pool defaults (size, timeouts, jit off) can be overridden in the URL, e.g. `?pool_max_conns=20` |
 | `TEAMX_ADDR` / `--addr` | listen address (default `127.0.0.1:8765`; the container uses `0.0.0.0:8765`) |
 | `--digest-chars` | size bound of the session-start digest (2500) |
-| `--question-ttl`, `--max-hops`, `--session-idle` | question expiry (24h), question chain cap (4), idle session close (2h) |
+| `--question-ttl`, `--max-hops`, `--session-idle`, `--handoff-retention` | question expiry (24h), question chain cap (4), idle session close (2h), handoffs kept (720h = 30 days) |
 | `TEAMX_URL` | server URL for hooks and MCP (default: config file written by `install`, else `http://127.0.0.1:8765`) |
 | `TEAMX=off` | disable the hooks |
 | `TEAMX_USER_NAME`, `TEAMX_USER_EMAIL`, `TEAMX_HOST`, `TEAMX_REPO`, `TEAMX_TASK` | identity overrides |
@@ -204,7 +208,10 @@ A private session gets the team block at start and can read (`team_now`, `team_s
 `team_inbox`, `teamx search`), but sends nothing about itself: no registration, goal, result,
 decision or transcript, and nothing in the local spool; `team_ask`, `team_reply` and
 `team_remember`, like `teamx ask`, `reply` and `remember` run in that directory, answer with an
-explicit error that names the reason. `teamx doctor` shows whether private mode is on here. It is decided on the client; the server is
+explicit error that names the reason. A private session's edits are not reported either,
+whatever repository the files are in; a public session's edits of files in a private
+repository or directory are dropped, the rest of the same edit is reported. `teamx doctor`
+shows whether private mode is on here. It is decided on the client; the server is
 unchanged. Turn it on for a shell or session with `TEAMX_PRIVATE=1`, or in the client config
 (`~/.config/teamx/config.json`, or `TEAMX_CONFIG`):
 
@@ -224,7 +231,7 @@ projects under it. By default nothing is private, a home directory included.
 
 ### Search
 
-`teamx search [--repo R] [--limit N] words…`, the MCP tool `team_search(query, repo?)` and
+`teamx search words… [--repo R] [--limit N] [--json]`, the MCP tool `team_search(query, repo?)` and
 `GET /v1/search` look through what the team recorded: decisions, findings and lessons
 (`team_remember`, `Decision:` lines) and every session's goal, plan and latest result, in all
 repositories. Postgres full-text search (`simple` configuration, so Russian and English

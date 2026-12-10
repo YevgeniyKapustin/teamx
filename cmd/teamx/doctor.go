@@ -12,8 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/enyonee/teamx/internal/adapter"
 	"github.com/enyonee/teamx/internal/client"
 	"github.com/enyonee/teamx/internal/hook"
@@ -185,179 +183,35 @@ func checkRepo(cwd string) check {
 
 // ---------------------------------------------------------------- agents
 
-func home() string { h, _ := os.UserHomeDir(); return h }
-
-type agentFiles struct {
-	dir       string   // the agent's home: absent means the agent is not used here
-	hookFiles []string // JSON files with a "hooks" object (claude, codex)
-	yamlFile  string   // hermes config.yaml
-	mcpJSON   []string // JSON files with mcpServers.team (claude)
-	mcpTOML   string   // codex config.toml
-	mark      string
-}
-
-func agentLayout(agent, cwd string) agentFiles {
-	switch agent {
-	case "claude":
-		dir := os.Getenv("CLAUDE_CONFIG_DIR")
-		cj := filepath.Join(home(), ".claude.json")
-		if dir != "" {
-			cj = filepath.Join(dir, ".claude.json")
-		} else {
-			dir = filepath.Join(home(), ".claude")
-		}
-		return agentFiles{dir: dir, mark: " hook --agent claude ",
-			hookFiles: []string{filepath.Join(dir, "settings.json"), filepath.Join(cwd, ".claude", "settings.local.json")},
-			mcpJSON:   []string{cj, filepath.Join(cwd, ".mcp.json")}}
-	case "codex":
-		dir := os.Getenv("CODEX_HOME")
-		if dir == "" {
-			dir = filepath.Join(home(), ".codex")
-		}
-		return agentFiles{dir: dir, mark: " hook --agent codex ",
-			hookFiles: []string{filepath.Join(dir, "hooks.json")}, mcpTOML: filepath.Join(dir, "config.toml")}
-	}
-	dir := os.Getenv("HERMES_HOME")
-	if dir == "" {
-		dir = filepath.Join(home(), ".hermes")
-	}
-	return agentFiles{dir: dir, mark: " hook --agent hermes ", yamlFile: filepath.Join(dir, "config.yaml")}
-}
-
-// commandsByEvent collects the hook commands of one agent configuration, per native event.
-func hookCommands(f agentFiles) (map[string][]string, []string) {
-	byEvent := map[string][]string{}
-	var seen []string
-	add := func(event, cmd string) {
-		if strings.Contains(cmd, f.mark) {
-			byEvent[event] = append(byEvent[event], cmd)
-		}
-	}
-	for _, p := range f.hookFiles {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		var doc struct {
-			Hooks map[string][]struct {
-				Hooks []struct {
-					Command string `json:"command"`
-				} `json:"hooks"`
-			} `json:"hooks"`
-		}
-		if json.Unmarshal(b, &doc) != nil {
-			continue
-		}
-		seen = append(seen, p)
-		for event, groups := range doc.Hooks {
-			for _, g := range groups {
-				for _, h := range g.Hooks {
-					add(event, h.Command)
-				}
-			}
-		}
-	}
-	if f.yamlFile != "" {
-		if b, err := os.ReadFile(f.yamlFile); err == nil {
-			var doc struct {
-				Hooks map[string][]struct {
-					Command string `yaml:"command"`
-				} `yaml:"hooks"`
-			}
-			if yaml.Unmarshal(b, &doc) == nil {
-				seen = append(seen, f.yamlFile)
-				for event, hs := range doc.Hooks {
-					for _, h := range hs {
-						add(event, h.Command)
-					}
-				}
-			}
-		}
-	}
-	return byEvent, seen
-}
-
-// mcpConfigured reports where the teamx MCP server is configured for the agent.
-func mcpConfigured(agent string, f agentFiles) string {
-	for _, p := range f.mcpJSON {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		var doc map[string]json.RawMessage
-		if json.Unmarshal(b, &doc) != nil {
-			continue
-		}
-		var top struct {
-			Servers map[string]json.RawMessage `json:"mcpServers"`
-		}
-		_ = json.Unmarshal(b, &top)
-		if _, ok := top.Servers["team"]; ok {
-			return p
-		}
-		// a user-level ~/.claude.json also keeps per-project servers
-		var proj struct {
-			Projects map[string]struct {
-				Servers map[string]json.RawMessage `json:"mcpServers"`
-			} `json:"projects"`
-		}
-		if json.Unmarshal(b, &proj) == nil {
-			for _, pr := range proj.Projects {
-				if _, ok := pr.Servers["team"]; ok {
-					return p
-				}
-			}
-		}
-	}
-	if f.mcpTOML != "" {
-		if b, err := os.ReadFile(f.mcpTOML); err == nil && strings.Contains(string(b), "[mcp_servers.team]") {
-			return f.mcpTOML
-		}
-	}
-	if f.yamlFile != "" {
-		if b, err := os.ReadFile(f.yamlFile); err == nil {
-			var doc struct {
-				Servers map[string]any `yaml:"mcp_servers"`
-			}
-			if yaml.Unmarshal(b, &doc) == nil {
-				if _, ok := doc.Servers["team"]; ok {
-					return f.yamlFile
-				}
-			}
-		}
-	}
-	return ""
-}
-
 func checkAgent(agent, cwd string) []check {
-	f := agentLayout(agent, cwd)
+	a, err := adapter.Get(agent)
+	if err != nil {
+		return []check{fail(agent, err.Error(), "")}
+	}
+	inst := a.Inspect(cwd)
 	hooksName, mcpName := agent+" hooks", agent+" MCP"
-	if st, err := os.Stat(f.dir); err != nil || !st.IsDir() {
-		// project-level wiring can exist without a user directory (claude)
-		if agent != "claude" {
-			return []check{ok(agent, f.dir+" not found: "+agent+" is not used on this machine (skipped)")}
-		}
+	if !inst.Used {
+		return []check{ok(agent, inst.Home+" not found: "+agent+" is not used on this machine (skipped)")}
 	}
 	install := fmt.Sprintf("teamx install --agent %s", agent)
 	var out []check
-	a, _ := adapter.Get(agent)
-	byEvent, files := hookCommands(f)
+	edit := inst.EditEvent
 	switch {
-	case len(byEvent) == 0:
+	case len(inst.Hooks) == 0:
 		detail := "no teamx hooks found"
-		if len(files) > 0 {
-			detail += " in " + strings.Join(files, ", ")
+		if len(inst.Files) > 0 {
+			detail += " in " + strings.Join(inst.Files, ", ")
 		}
 		out = append(out, warn(hooksName, detail, install))
 	default:
 		var missing []string
 		for _, e := range a.NativeEvents() {
-			if len(byEvent[e]) == 0 && e != editEvent[agent] {
+			if len(inst.Hooks[e]) == 0 && e != edit {
 				missing = append(missing, e)
 			}
 		}
 		sort.Strings(missing)
-		bin := hookBinary(byEvent, f.mark)
+		bin := hookBinary(inst.Hooks, adapter.HookMark(agent))
 		switch {
 		case bin != "" && !fileExists(bin):
 			out = append(out, fail(hooksName, "hooks call "+bin+", which no longer exists",
@@ -368,26 +222,23 @@ func checkAgent(agent, cwd string) []check {
 				total-len(missing), total, strings.Join(missing, ", ")), install))
 		default:
 			out = append(out, ok(hooksName, fmt.Sprintf("session events wired (%s), binary %s",
-				strings.Join(files, ", "), bin)))
+				strings.Join(inst.Files, ", "), bin)))
 		}
 		// the edit hook came with v0.2: hooks installed by an older teamx lack it
-		if e := editEvent[agent]; len(byEvent[e]) == 0 {
-			out = append(out, warn(agent+" edit hook", e+" is not wired: overlaps with teammates' edits are "+
+		if len(inst.Hooks[edit]) == 0 {
+			out = append(out, warn(agent+" edit hook", edit+" is not wired: overlaps with teammates' edits are "+
 				"not reported (the hook came with teamx v0.2; older installs lack it)", "reinstall: "+install))
 		} else {
-			out = append(out, ok(agent+" edit hook", e+" wired: edited files are reported, overlaps come back"))
+			out = append(out, ok(agent+" edit hook", edit+" wired: edited files are reported, overlaps come back"))
 		}
 	}
-	if where := mcpConfigured(agent, f); where != "" {
-		out = append(out, ok(mcpName, "team tools configured in "+where))
+	if inst.MCP != "" {
+		out = append(out, ok(mcpName, "team tools configured in "+inst.MCP))
 	} else {
 		out = append(out, warn(mcpName, "the teamx MCP server is not configured: the agent has no team_* tools", install))
 	}
 	return out
 }
-
-// editEvent is the native hook that reports edited files (overlaps), per agent.
-var editEvent = map[string]string{"claude": "PostToolUse", "codex": "PostToolUse", "hermes": "post_tool_call"}
 
 // checkPrivate shows whether sessions started here are private: they read the team, publish nothing.
 func checkPrivate(cwd string) check {

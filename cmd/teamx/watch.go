@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -47,7 +48,7 @@ func (x *cli) watch(ctx context.Context, args []string) error {
 	}
 	q := ""
 	if r != "" {
-		q = "&repo=" + urlEscape(r)
+		q = "&" + url.Values{"repo": {r}}.Encode()
 	}
 	scope := "all repositories"
 	if r != "" {

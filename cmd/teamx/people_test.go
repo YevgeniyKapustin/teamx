@@ -48,23 +48,7 @@ func (e *tenv) run(t *testing.T, cmd string, args ...string) (string, error) {
 	t.Helper()
 	var out, errw bytes.Buffer
 	x := &cli{c: &client.Client{URL: e.srv.URL, HTTP: e.srv.Client()}, cwd: e.cwd, out: &out, errw: &errw, now: time.Now}
-	var err error
-	switch cmd {
-	case "now":
-		err = x.nowCmd(args)
-	case "ask":
-		err = x.ask(args)
-	case "inbox":
-		err = x.inbox(args)
-	case "reply":
-		err = x.reply(args)
-	case "remember":
-		err = x.remember(args)
-	case "standup":
-		err = x.standup(args)
-	default:
-		t.Fatal("unknown command " + cmd)
-	}
+	err := x.runCmd(context.Background(), cmd, args)
 	return out.String(), err
 }
 

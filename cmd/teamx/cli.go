@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -152,15 +153,15 @@ func (x *cli) nowCmd(args []string) error {
 	if r == "" && *task == "" && !*all {
 		r = ident.Repo(x.cwd)
 	}
-	q := make([]string, 0, 2)
+	q := url.Values{}
 	if r != "" {
-		q = append(q, "repo="+urlEscape(r))
+		q.Set("repo", r)
 	}
 	if *task != "" {
-		q = append(q, "task="+urlEscape(*task))
+		q.Set("task", *task)
 	}
 	var out api.NowResponse
-	if err := x.call("GET", "/v1/now?"+strings.Join(q, "&"), nil, &out); err != nil {
+	if err := x.call("GET", "/v1/now?"+q.Encode(), nil, &out); err != nil {
 		return err
 	}
 	if *asJSON {
@@ -216,10 +217,6 @@ func (x *cli) nowCmd(args []string) error {
 		field("latest", s.LatestResult)
 	}
 	return nil
-}
-
-func urlEscape(s string) string {
-	return strings.NewReplacer("%", "%25", "&", "%26", "#", "%23", "+", "%2B", " ", "%20", "?", "%3F").Replace(s)
 }
 
 // ---------------------------------------------------------------- ask
@@ -280,7 +277,7 @@ func (x *cli) inbox(args []string) error {
 	}
 	me := x.actor()
 	var out map[string][]core.InboxItem
-	if err := x.call("GET", "/v1/inbox?user="+urlEscape(me.Key()), nil, &out); err != nil {
+	if err := x.call("GET", "/v1/inbox?"+url.Values{"user": {me.Key()}}.Encode(), nil, &out); err != nil {
 		return err
 	}
 	if *asJSON {

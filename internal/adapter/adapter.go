@@ -30,6 +30,9 @@ type Adapter interface {
 	Install(opts InstallOptions) ([]string, error)
 	// Uninstall removes exactly what Install added.
 	Uninstall(opts InstallOptions) ([]string, error)
+	// Inspect reports what the agent's configuration holds of teamx, at user level and in the
+	// project directory projectDir; it only reads.
+	Inspect(projectDir string) Installation
 }
 
 // InstallOptions configure Install/Uninstall.

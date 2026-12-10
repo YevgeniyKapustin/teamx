@@ -1,31 +1,32 @@
 package main
 
 import (
-	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/enyonee/teamx/internal/api"
-	"github.com/enyonee/teamx/internal/client"
+	"github.com/enyonee/teamx/internal/redact"
 )
 
-// searchCmd: teamx search [--repo R] [--limit N] <words...>
-func searchCmd(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("search", flag.ContinueOnError)
+const searchUsage = "usage: teamx search <words…> [--repo R] [--limit N] [--json]"
+
+// search: teamx search <words…> [--repo R] [--limit N] [--json]
+func (x *cli) search(args []string) error {
+	fs := newFlags("search", x.errw)
 	repo := fs.String("repo", "", "only this repository (default: all)")
 	limit := fs.Int("limit", 0, "most results (default 8, at most 25)")
-	if err := fs.Parse(args); err != nil {
+	asJSON := fs.Bool("json", false, "machine-readable output")
+	rest, err := parseFlags(fs, args)
+	if err != nil {
 		return err
 	}
-	query := strings.Join(fs.Args(), " ")
+	// the query leaves the machine: scrub secrets as everything else that is sent
+	query := redact.String(strings.Join(rest, " "))
 	if strings.TrimSpace(query) == "" {
-		return errors.New("usage: teamx search [--repo R] [--limit N] <words>")
+		return errors.New(searchUsage)
 	}
 	q := url.Values{"q": {query}}
 	if *repo != "" {
@@ -34,14 +35,14 @@ func searchCmd(args []string, stdout io.Writer) error {
 	if *limit > 0 {
 		q.Set("limit", strconv.Itoa(*limit))
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	c := client.New()
 	var out api.SearchResponse
-	if err := c.Do(ctx, "GET", "/v1/search?"+q.Encode(), nil, &out); err != nil {
-		return fmt.Errorf("search on %s: %w", c.URL, err)
+	if err := x.call("GET", "/v1/search?"+q.Encode(), nil, &out); err != nil {
+		return err
 	}
-	fmt.Fprint(stdout, formatSearch(out))
+	if *asJSON {
+		return x.printJSON(out)
+	}
+	fmt.Fprint(x.out, formatSearch(out))
 	return nil
 }
 

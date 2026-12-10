@@ -61,7 +61,6 @@ Usage:
   teamx mcp [--agent <agent>]
   teamx install --agent <agent> [--scope user|project] [--project-dir DIR] [--url URL] [--dry-run]
   teamx uninstall --agent <agent> [--scope user|project] [--project-dir DIR] [--dry-run]
-  teamx search [--repo R] [--limit N] <words>   (search the team's decisions and session summaries)
   teamx healthcheck [--url URL]                 (exit 0 when GET /health answers 200; for containers)
   teamx spool flush                             (deliver events queued by short-lived hooks)
   teamx now [--repo R] [--task T] [--all] [--json]       who is doing what (default: this repository)
@@ -71,6 +70,7 @@ Usage:
   teamx remember <text…> [--kind decision|finding|lesson] [--json]
   teamx watch [--repo R] [--all] [--turns] [--json]      live feed of the team (Ctrl-C to stop)
   teamx standup [--since 24h] [--repo R] [--all] [--user U] [--json]
+  teamx search <words…> [--repo R] [--limit N] [--json]  search the team's decisions and session summaries
   teamx doctor [--json]                                  check server, hooks, MCP, identity, spool (exit 1 on fail)
   teamx version
 
@@ -99,11 +99,9 @@ func main() {
 		err = mcpCmd(args)
 	case "spool":
 		err = spoolCmd(args, os.Stdout)
-	case "search":
-		err = searchCmd(args, os.Stdout)
 	case "healthcheck":
 		os.Exit(healthcheckCmd(args, os.Stdout, os.Stderr))
-	case "now", "ask", "inbox", "reply", "remember", "watch", "standup":
+	case "now", "ask", "inbox", "reply", "remember", "watch", "standup", "search":
 		err = peopleCmd(cmd, args)
 	case "doctor":
 		cwd, _ := os.Getwd()
@@ -139,6 +137,7 @@ func serve(args []string) error {
 	ttl := fs.Duration("question-ttl", 24*time.Hour, "an unanswered question expires after this long")
 	hops := fs.Int("max-hops", 4, "longest chain of questions asked while answering questions")
 	idle := fs.Duration("session-idle", 2*time.Hour, "close an active session after this long without events")
+	handoffs := fs.Duration("handoff-retention", 30*24*time.Hour, "delete task handoffs of sessions closed longer ago than this")
 	_ = fs.Parse(args)
 	if *dbURL == "" {
 		return errors.New("database URL is not set: pass --database-url or set TEAMX_DATABASE_URL")
@@ -158,7 +157,8 @@ func serve(args []string) error {
 	if len(applied) > 0 {
 		log.Info("migrations applied", "versions", applied)
 	}
-	svc := core.New(pool, core.Config{DigestChars: *digest, QuestionTTL: *ttl, MaxHops: *hops, SessionIdle: *idle})
+	svc := core.New(pool, core.Config{DigestChars: *digest, QuestionTTL: *ttl, MaxHops: *hops, SessionIdle: *idle,
+		HandoffRetention: *handoffs})
 	go func() {
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()
@@ -330,27 +330,34 @@ func installSummary(cmd, agent, scope string, dry bool, changes []string, err er
 func peopleCmd(cmd string, args []string) error {
 	cwd, _ := os.Getwd()
 	x := &cli{c: client.New(), cwd: cwd, out: os.Stdout, errw: os.Stderr, now: time.Now}
-	var err error
-	switch cmd {
-	case "now":
-		err = x.nowCmd(args)
-	case "ask":
-		err = x.ask(args)
-	case "inbox":
-		err = x.inbox(args)
-	case "reply":
-		err = x.reply(args)
-	case "remember":
-		err = x.remember(args)
-	case "standup":
-		err = x.standup(args)
-	case "watch":
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		err = x.watch(ctx, args)
-	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	err := x.runCmd(ctx, cmd, args)
 	if errors.Is(err, flag.ErrHelp) {
 		return nil
 	}
 	return err
+}
+
+// runCmd runs one people command.
+func (x *cli) runCmd(ctx context.Context, cmd string, args []string) error {
+	switch cmd {
+	case "now":
+		return x.nowCmd(args)
+	case "ask":
+		return x.ask(args)
+	case "inbox":
+		return x.inbox(args)
+	case "reply":
+		return x.reply(args)
+	case "remember":
+		return x.remember(args)
+	case "standup":
+		return x.standup(args)
+	case "search":
+		return x.search(args)
+	case "watch":
+		return x.watch(ctx, args)
+	}
+	return fmt.Errorf("unknown command %q", cmd)
 }
